@@ -77,6 +77,7 @@ async fn main() -> std::io::Result<()> {
         ],
         long_delay_secs: 2..8,
         handshake_timeout: Duration::from_secs(30),
+        max_paths_per_client: 0,
         // One guard shared by every connection.
         replay_guard: Some(Arc::new(ReplayGuard::new(60_000))),
     };

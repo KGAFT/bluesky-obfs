@@ -40,6 +40,8 @@ pub struct FakeCodecCfg {
     pub long_delay_secs: Range<u16>,
     pub replay_guard: Option<Arc<ReplayGuard>>,
     pub handshake_timeout: Duration,
+    /// Maximum concurrent paths per multipath client key. Zero allows unlimited paths.
+    pub max_paths_per_client: u64,
 }
 
 #[derive(Clone)]
@@ -452,7 +454,7 @@ impl FakeCodec {
         let mut proxy_endpoint: Option<(ProxyEndpoint, SenderSideChannel)> = None;
         let mut temp_transport = Framed::new(TempTransport::new(stream), TlsCodec::new());
         let mut base_tls_header: Option<Vec<u8>> = None;
-
+	
         loop {
             tokio::select! {
                 recv_packet = receive_message(&mut temp_transport) => {

@@ -31,9 +31,13 @@ bytes = "1.12"
 tokio-util = {version = "0.7", features = ["codec"]}
 num_enum = "0.7"
 futures-util = "0.3.34"
+pin-project-lite = "0.2"
 spake2 = "0.4"
 the-fourth-utils = {version = "0.1", features = ["encryption-util", "codec", "structure-type"]}
 aes-gcm = "0.10.3"
+aggligator = "0.12"
+scopeguard = "1.2"
+
 
 [profile.release]
 opt-level = 3

@@ -180,6 +180,7 @@ pub async fn test_fake_tls_codec_server(pbk_key: Vec<u8>){
         allowed_delays: vec![DelayType::ArraySort((32, 2)), DelayType::SpinLoop(Duration::from_micros(150)), DelayType::ArraySort((22, 2))],
         long_delay_secs: 2..8,
         handshake_timeout: Duration::from_secs(30),
+        max_paths_per_client: 0,
         replay_guard: Some(Arc::new(ReplayGuard::new(60_000))),
     };
 
@@ -248,6 +249,7 @@ pub async fn test_fake_tls_codec_client(pbk_key: Vec<u8>){
         allowed_delays: vec![DelayType::ArraySort((32, 2)), DelayType::SpinLoop(Duration::from_micros(150)), DelayType::ArraySort((22, 2))],
         long_delay_secs: 2..8,
         handshake_timeout: Duration::from_secs(30),
+        max_paths_per_client: 0,
         replay_guard: None,
     };
 

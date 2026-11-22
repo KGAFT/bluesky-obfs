@@ -3,6 +3,7 @@ pub mod util;
 pub mod tests;
 pub mod codec;
 pub mod obfs_data;
+pub mod stream;
 
 pub use wreq;
 pub use tls_parser;

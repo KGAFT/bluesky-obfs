@@ -22,6 +22,7 @@ use the_fourth_utils::util::session_keys::{
     CONFIRM_LABEL_CLIENT, CONFIRM_LABEL_SERVER, constant_time_eq, derive_confirmation_tag,
 };
 use tokio_util::bytes::Bytes;
+use std::ops::Range;
 
 /// Upper bound on a login, enforced before it reaches a credential lookup.
 pub const MAX_LOGIN_LEN: usize = 255;
@@ -130,6 +131,14 @@ impl Spake2Injector {
             Spake2State::SecondPartNegotiated(shared) => Some(shared.as_slice()),
             _ => None,
         }
+    }
+
+    fn select_allowed_packets_after_handshake(range_of_packets: Option<Range<f64>>) -> f64 {
+	if let Some(range) = range_of_packets{
+	    rand::random_range(range)
+	} else {
+	    1.0f64
+	}
     }
 
     /// Our own confirmation tag — client tag when we are the client, server tag
@@ -248,15 +257,18 @@ impl Spake2Injector {
                         }
                     }
                 } else {
+		    
                     if is_app {
                         self.tx_counter += 1;
-                    }
+
+		    }
                     Some(data)
                 }
             }
             Spake2State::SecondPartNegotiated(_) => {
                 if is_app {
                     self.tx_counter += 1;
+                    
                 }
                 Some(data)
             }

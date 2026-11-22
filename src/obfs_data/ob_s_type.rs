@@ -37,6 +37,8 @@ pub enum ObSType {
     PacketContainerE,
     PacketContainerB,
     ServerBegin,
+    MultipathConnect,
+    MultipathKeyAnswer,
 }
 
 impl_structure_type!(
@@ -48,6 +50,8 @@ impl_structure_type!(
     PacketContainerE => (PacketContainer, ArchivedPacketContainer),
     PacketContainerB => (PacketContainerBytes, ArchivedPacketContainerBytes),
     ServerBegin => (ServerBeginStruct, ArchivedServerBeginStruct),
+    MultipathConnect => (MultipathConnect, ArchivedMultipathConnect),
+    MultipathKeyAnswer => (MultipathKeyAnswer, ArchivedMultipathKeyAnswer),
 );
 
 impl_strong_type!(
@@ -57,6 +61,8 @@ impl_strong_type!(
     PacketContainer => ArchivedPacketContainer,
     PacketContainerBytes => ArchivedPacketContainerBytes,
     ServerBeginStruct => ArchivedServerBeginStruct,
+    MultipathConnect => ArchivedMultipathConnect,
+    MultipathKeyAnswer => ArchivedMultipathKeyAnswer,
 );
 
 pub const CLIENT_VALIDATE_MSG: &str = "client hello message!";
@@ -64,6 +70,41 @@ pub const SERVER_VALIDATE_MSG: &str = "server hello message!";
 
 pub const CLIENT_BEGIN: &str = "client begin!";
 pub const SERVER_BEGIN: &str = "server begin!";
+
+#[derive(Serialize, Deserialize, Debug, Archive)]
+#[rkyv(crate = the_fourth_utils::rkyv)]
+pub struct MultipathConnect{
+    pub s_type: ObSType,
+    pub key: Option<u64>
+}
+
+
+impl Default for MultipathConnect{
+    fn default() -> Self {
+        Self{
+            s_type: ObSType::MultipathConnect,
+            key: None
+        }
+    }
+}
+
+/// Sent before the Aggligator handshake when the server assigns a new client key.
+#[derive(Serialize, Deserialize, Debug, Archive)]
+#[rkyv(crate = the_fourth_utils::rkyv)]
+pub struct MultipathKeyAnswer {
+    pub s_type: ObSType,
+    pub key: u64,
+}
+
+impl MultipathKeyAnswer {
+    pub fn new(key: u64) -> Self {
+        Self {
+            s_type: ObSType::MultipathKeyAnswer,
+            key,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Archive)]
 #[rkyv(crate = the_fourth_utils::rkyv)]
 pub struct PacketContainer {

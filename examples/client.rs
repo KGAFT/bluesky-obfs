@@ -83,6 +83,7 @@ async fn main() {
         ],
         long_delay_secs: 2..8,
         handshake_timeout: Duration::from_secs(30),
+        max_paths_per_client: 0,
         replay_guard: None,
     };
 
