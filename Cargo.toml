@@ -37,7 +37,7 @@ the-fourth-utils = {version = "0.1", features = ["encryption-util", "codec", "st
 aes-gcm = "0.10.3"
 aggligator = "0.12"
 scopeguard = "1.2"
-
+atomic-time = "1.0"
 
 [profile.release]
 opt-level = 3

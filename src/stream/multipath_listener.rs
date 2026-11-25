@@ -1,22 +1,19 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
 
-use aggligator::io::{DynSink, DynStream, TxRxBox};
+use aggligator::io::TxRxBox;
 use aggligator::{Cfg, Link, Listener, Server};
 use bytes::BytesMut;
 use futures_util::{SinkExt, StreamExt, TryStreamExt};
 use the_fourth_utils::structures::s_type;
 use tokio::net::TcpListener;
-use tokio_util::codec::Framed;
 
+use super::{PathRx, PathTx};
 use crate::codec::fake_codec::{FakeCodec, FakeCodecCfg};
 use crate::obfs_data::ob_s_type::{MultipathConnect, MultipathKeyAnswer};
 use crate::stream::metered_stream::MeteredStream;
 
-type PathTx = Pin<Box<dyn DynSink>>;
-type PathRx = Pin<Box<dyn DynStream>>;
 pub type ClientServer = Server<PathTx, PathRx, SocketAddr>;
 pub type ClientListener = Listener<PathTx, PathRx, SocketAddr>;
 
@@ -81,7 +78,7 @@ impl MultiPathListener {
             ));
         }
 
-        let mut framed = Framed::new(stream, codec);
+        let mut framed = codec.into_framed(stream);
         let frame = tokio::time::timeout(self.cfg.handshake_timeout, framed.try_next())
             .await??
             .ok_or_else(|| {
@@ -162,8 +159,9 @@ async fn register_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stream::multipath_client;
     use aggligator::io::{IoRx, IoTx};
-    use tokio::io::{duplex, split};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex, split};
     use tokio::time::{Duration, timeout};
 
     fn path_pair() -> (TxRxBox, TxRxBox) {
@@ -180,9 +178,11 @@ mod tests {
         let (task, outgoing, control) = aggligator::connect(Cfg::default());
         tokio::spawn(task.run());
         let mut clients = HashMap::new();
-        let (local, mut remote) = path_pair();
+        let (mut local, mut remote) = path_pair();
         let accept = async {
-            let (key, _) = register_path(&mut clients, limit, None, peer, local)
+            let requested = read_key(&local.try_next().await.unwrap().unwrap()).unwrap();
+            assert_eq!(requested, None);
+            let (key, _) = register_path(&mut clients, limit, requested, peer, local)
                 .await
                 .unwrap();
             let mut listener = clients.get_mut(&key).unwrap().listener.take().unwrap();
@@ -191,14 +191,20 @@ mod tests {
             (key, channel)
         };
         let connect = async {
-            remote.try_next().await.unwrap().expect("key answer");
-            control
+            let key = multipath_client::register(&mut remote, None, Duration::from_secs(5))
+                .await
+                .unwrap();
+            let first = control
                 .add(remote.tx, remote.rx, peer, &[], None)
                 .await
                 .unwrap();
-            outgoing.connect().await.unwrap()
+            (key, first, outgoing.connect().await.unwrap())
         };
-        let ((key, _server_channel), _client_channel) = tokio::join!(accept, connect);
+        let ((key, server_channel), (client_key, first, client_channel)) =
+            tokio::join!(accept, connect);
+        assert_eq!(key, client_key);
+        let mut server_stream = server_channel.into_stream();
+        let mut client_stream = client_channel.into_stream();
 
         for path_number in 2..=3 {
             if limit != 0 && path_number > limit {
@@ -210,16 +216,36 @@ mod tests {
                 clients[&key].paths.last().unwrap().disconnect().await;
             }
 
-            let (local, remote) = path_pair();
+            let (mut local, mut remote) = path_pair();
             let (registered, added) = tokio::join!(
-                register_path(&mut clients, limit, Some(key), peer, local),
-                control.add(remote.tx, remote.rx, peer, &[], None),
+                async {
+                    let requested = read_key(&local.try_next().await.unwrap().unwrap()).unwrap();
+                    assert_eq!(requested, Some(key));
+                    register_path(&mut clients, limit, requested, peer, local).await
+                },
+                async {
+                    multipath_client::register(
+                        &mut remote,
+                        Some(client_key),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .unwrap();
+                    control.add(remote.tx, remote.rx, peer, &[], None).await
+                },
             );
             let (registered_key, server) = registered.unwrap();
             assert_eq!(registered_key, key);
             assert!(server.is_none());
             added.unwrap();
         }
+
+        first.disconnect().await;
+        client_stream.write_all(b"ping").await.unwrap();
+        client_stream.flush().await.unwrap();
+        let mut message = [0; 4];
+        server_stream.read_exact(&mut message).await.unwrap();
+        assert_eq!(&message, b"ping");
     }
 
     #[tokio::test]

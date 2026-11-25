@@ -34,6 +34,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast;
 #[cfg(test)]
 use wreq::{Client, Proxy};
+use crate::stream::multipath_client::PathScalingStrategy;
 
 #[tokio::test]
 async fn test_proxy() {
@@ -182,6 +183,7 @@ pub async fn test_fake_tls_codec_server(pbk_key: Vec<u8>){
         handshake_timeout: Duration::from_secs(30),
         max_paths_per_client: 0,
         replay_guard: Some(Arc::new(ReplayGuard::new(60_000))),
+        path_scaling_strategy: PathScalingStrategy::OnDiffBetweenTxAndRx(0.5, 100..500),
     };
 
     let listener = TcpListener::bind("0.0.0.0:443").await.unwrap();
@@ -251,6 +253,7 @@ pub async fn test_fake_tls_codec_client(pbk_key: Vec<u8>){
         handshake_timeout: Duration::from_secs(30),
         max_paths_per_client: 0,
         replay_guard: None,
+        path_scaling_strategy: PathScalingStrategy::OnDiffBetweenTxAndRx(0.5, 100..500),
     };
 
     let mut cli_codec = FakeCodec::new(cfg_client);

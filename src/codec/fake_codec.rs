@@ -22,6 +22,7 @@ use the_fourth_utils::structures::transport::{AsyncReadWrite, Transport};
 use tokio_util::bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio_util::codec::{Decoder, Encoder, Framed};
 use wreq::{Client, Emulation, Proxy};
+use crate::stream::multipath_client::PathScalingStrategy;
 
 #[derive(Clone)]
 pub struct FakeCodecCfg {
@@ -42,6 +43,7 @@ pub struct FakeCodecCfg {
     pub handshake_timeout: Duration,
     /// Maximum concurrent paths per multipath client key. Zero allows unlimited paths.
     pub max_paths_per_client: u64,
+    pub path_scaling_strategy: PathScalingStrategy,
 }
 
 #[derive(Clone)]
@@ -236,6 +238,14 @@ impl TfCodec for FakeCodec {
 }
 
 impl FakeCodec {
+    /// Decode bytes read ahead during setup before waiting for more socket data.
+    pub(crate) fn into_framed<T>(mut self, io: T) -> Framed<T, Self> {
+        let buffered = std::mem::take(&mut self.leftover);
+        let mut parts = tokio_util::codec::FramedParts::new(io, self);
+        parts.read_buf = buffered;
+        Framed::from_parts(parts)
+    }
+
     pub fn new(cfg: FakeCodecCfg) -> Self {
         Self {
             cfg,

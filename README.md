@@ -42,22 +42,118 @@ The pattern files are specific to one cover site and are git-ignored. Delete the
 
 ## Using the library
 
-The main entry point is `FakeCodec`. Configure it with `FakeCodecCfg` and run `setup_stream` on a connected TCP stream. If setup succeeds, wrap the stream in `Framed`:
+### Single TCP connection with manual setup
+
+Use `FakeCodec` directly when your application sends and receives individual frames. On the client, connect a `TcpStream` to the server. On the server, accept a `TcpStream` from a `TcpListener`. Each side then runs the same setup with its own `FakeCodecCfg`.
 
 ```rust
 use bsobfs::codec::fake_codec::{FakeCodec, FakeCodecCfg};
+use std::io;
+use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
 
-let mut codec = FakeCodec::new(cfg);
-if codec.setup_stream(&mut tcp).await {
-    let mut framed = Framed::new(tcp, codec);
-    // send/receive Bytes through `framed`
-} else {
-    // failed handshake: count it towards a blacklist
+async fn handshake(mut tcp: TcpStream, cfg: FakeCodecCfg) -> io::Result<Framed<TcpStream, FakeCodec>> {
+    let mut codec = FakeCodec::new(cfg);
+    if !codec.setup_stream(&mut tcp).await {
+        return Err(io::Error::other("codec handshake failed"));
+    }
+    Ok(Framed::new(tcp, codec))
 }
 ```
 
-Main `FakeCodecCfg` fields:
+The returned `Framed` sends `Bytes` with `SinkExt::send` and receives `BytesMut` with `TryStreamExt::try_next`. The runnable proxy examples use this API. [Client](examples/client.rs) · [Server](examples/server.rs)
+
+### Multipath connections
+
+`MultipathClient` presents one ordered Tokio `AsyncRead`/`AsyncWrite` byte stream over one or more authenticated TCP connections to the same `MultiPathListener`. Use the multipath API on both ends. The target passed to `connect` is your server's address. The cover site (for example, `https://example.com/`) belongs in `FakeCodecCfg` and is used during each path's handshake.
+
+#### Client
+
+This client starts with one path and can grow to three as it sends data. It expects the echo server below.
+
+```rust
+use bsobfs::codec::fake_codec::FakeCodecCfg;
+use bsobfs::stream::multipath_client::{MultipathClient, PathScalingStrategy};
+use std::{io, net::SocketAddr};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+async fn ping(server: SocketAddr, mut cfg: FakeCodecCfg) -> io::Result<()> {
+    cfg.max_paths_per_client = 3;
+    cfg.path_scaling_strategy = PathScalingStrategy::ConstantScalingToMaxOfServer(100..500);
+    let mut stream = MultipathClient::connect(server, cfg).await?;
+
+    stream.write_all(b"ping").await?;
+    stream.flush().await?;
+    let mut reply = [0; 4];
+    stream.read_exact(&mut reply).await?;
+    assert_eq!(&reply, b"ping");
+    stream.shutdown().await
+}
+```
+
+Each successful nonempty uplink write checks the scaling strategy, including vectored writes. When a check calls for another path, the client picks a delay in milliseconds from the configured range (`100..500` means 100 through 499 ms). It opens the path in the background while the stream continues carrying data. Only one automatic opening can be pending at a time.
+
+| Client strategy | When another path opens |
+|-----------------|-------------------------|
+| `ConstantScalingToMaxOfServer(100..500)` | A write schedules another path while the client has capacity. |
+| `OnDiffBetweenTxAndRx(0.5, 100..500)` | A write schedules a path when the faster of the aggregate upload and download rates is at least 50% higher than the slower rate. One-way traffic qualifies. |
+| `DoNotScale` | The application decides when to call `open_path()`. |
+
+To open a second path manually, replace the connection setup in `ping` with the following. Both paths then carry the same stream. `open_path().await` returns a link handle on success or an error if the additional connection fails.
+
+```rust
+cfg.max_paths_per_client = 2;
+cfg.path_scaling_strategy = PathScalingStrategy::DoNotScale;
+let mut stream = MultipathClient::connect(server, cfg).await?;
+let _second_path = stream.open_path().await?;
+```
+
+#### Server
+
+Keep calling `MultiPathListener::accept` while sessions are active. The first path returns `(key, Some(server))`. Take the per-client listener once and run the task it yields to drive the stream. Later paths return `(key, None)` and join the existing session automatically.
+
+```rust
+use bsobfs::codec::fake_codec::FakeCodecCfg;
+use bsobfs::stream::multipath_listener::{ClientListener, MultiPathListener};
+use std::io;
+use tokio::{io::AsyncWriteExt, net::TcpListener, task::JoinSet};
+
+async fn echo(mut incoming: ClientListener) -> io::Result<()> {
+    let (task, channel, _) = incoming.accept().await?;
+    tokio::spawn(task.run());
+    let (mut reader, mut writer) = tokio::io::split(channel.into_stream());
+    tokio::io::copy(&mut reader, &mut writer).await?;
+    writer.shutdown().await
+}
+
+async fn serve(tcp: TcpListener, mut cfg: FakeCodecCfg) -> io::Result<()> {
+    cfg.max_paths_per_client = 3;
+    let mut listener = MultiPathListener::new(tcp, cfg);
+    let mut sessions = JoinSet::new();
+    loop {
+        while let Some(done) = sessions.try_join_next() {
+            listener.remove_client(done?);
+        }
+        match listener.accept().await {
+            Ok((key, Some(_))) => {
+                let incoming = listener.take_listener(key).expect("new client listener");
+                sessions.spawn(async move {
+                    if let Err(err) = echo(incoming).await {
+                        eprintln!("session {key}: {err}");
+                    }
+                    key
+                });
+            }
+            Ok((_, None)) => {} // An additional path joined a running session.
+            Err(err) => eprintln!("accepting path: {err}"),
+        }
+    }
+}
+```
+
+The server enforces `max_paths_per_client` per session key, counting the first path. Set the same limit on the client to stop automatic opening attempts at that count. Zero means unlimited. The integration test exercises delayed opening, refusal at the server limit, and bidirectional traffic after the first path disconnects. [Multipath integration test](src/stream/multipath_tests.rs)
+
+### Configuration
 
 | Field | Purpose |
 |-------|---------|
@@ -73,6 +169,8 @@ Main `FakeCodecCfg` fields:
 | `rate_limiter` | Optional server-side shaping limits |
 | `replay_guard` | Server-side `Arc<ReplayGuard>`, shared by all connections |
 | `handshake_timeout` | Upper bound on `setup_stream` |
+| `max_paths_per_client` | Maximum active paths per multipath session on the server and the client's limit for automatic scaling. Zero means unlimited. |
+| `path_scaling_strategy` | Client policy for opening additional multipath connections on uplink writes. |
 
 Credentials come from two traits you implement:
 
@@ -142,4 +240,4 @@ Limitations:
 cargo test
 ```
 
-Several tests make real network connections (for example, to `www.google.com` and the cover site), so they need internet access.
+Run `cargo test --lib stream::multipath` for the multipath client and listener tests. The end-to-end test binds the listener to `127.0.0.1:19940`, uses port `19941` for the setup proxy, and needs internet access to reach `example.com:443`.

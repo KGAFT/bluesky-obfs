@@ -23,6 +23,7 @@ use bsobfs::codec::fake_codec::{ClientCredentialProvider, CredentialsSide, FakeC
 use bsobfs::http_proxy::proxy_interface::ProxyInterface;
 use bsobfs::obfs_data::delay_generator::DelayType;
 use bsobfs::obfs_data::pattern_store::PatternStore;
+use bsobfs::stream::multipath_client::PathScalingStrategy;
 use bsobfs::the_fourth_utils::async_trait::async_trait;
 use bsobfs::the_fourth_utils::sha2::{Digest, Sha256};
 use bsobfs::util::io_util::{receive_message, send_message};
@@ -84,6 +85,7 @@ async fn main() {
         long_delay_secs: 2..8,
         handshake_timeout: Duration::from_secs(30),
         max_paths_per_client: 0,
+        path_scaling_strategy: PathScalingStrategy::DoNotScale,
         replay_guard: None,
     };
 
