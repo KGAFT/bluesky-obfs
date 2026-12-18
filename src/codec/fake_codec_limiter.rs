@@ -35,57 +35,101 @@ pub struct FakeCodecRateLimiter {
     client_pattern: ConnectionPattern,
     bandwidth_counter: usize,
     packet_counter: usize,
-    out_of_pattern_packet: Vec<usize>,
-    cfg: FakeCodecRateLimiterCfg,
+    unmatched: usize,
+    max_packets: f64,
+    max_bandwidth: f64,
+    max_unmatched: f64,
+    invalid: bool,
 }
 
 impl FakeCodecRateLimiter {
-    pub fn new(security_cfg: FakeCodecRateLimiterCfg) -> Self {
+    pub fn new(cfg: FakeCodecRateLimiterCfg) -> Self {
+        let count = cfg.client_pattern.order_overall_len();
+        let bandwidth = cfg.client_pattern.bandwidth_overall_len();
+        let rates = [
+            cfg.packet_count_max_derivation_percent,
+            cfg.bandwidth_max_derivation_percent,
+            cfg.out_of_pattern_packets_max_ratio_percent,
+        ];
+        let max_packets = count as f64 * (1.0 + rates[0]) + cfg.packet_count_slack as f64;
+        let max_bandwidth = bandwidth as f64 * (1.0 + rates[1]) + cfg.bandwidth_slack_bytes as f64;
+        let max_unmatched = count as f64 * rates[2] + cfg.out_of_pattern_packets_slack as f64;
+        let invalid = count == 0
+            || bandwidth == 0
+            || rates.iter().any(|r| !r.is_finite() || *r < 0.0)
+            || ![max_packets, max_bandwidth, max_unmatched]
+                .iter()
+                .all(|n| n.is_finite());
         Self {
-            client_pattern: security_cfg.client_pattern.clone(),
+            client_pattern: cfg.client_pattern,
             bandwidth_counter: 0,
             packet_counter: 0,
-            out_of_pattern_packet: vec![],
-            cfg: security_cfg,
+            unmatched: 0,
+            max_packets,
+            max_bandwidth,
+            max_unmatched,
+            invalid,
         }
     }
 
     pub fn register_client_packet(&mut self, packet: &[u8]) {
-        self.bandwidth_counter += packet.len();
-        self.packet_counter += 1;
-        if !self.client_pattern.check_if_size_exists(packet.len()) {
-            self.out_of_pattern_packet.push(self.packet_counter);
+        if self.invalid {
+            return;
         }
+        let unmatched = !self.client_pattern.check_if_size_exists(packet.len());
+        let (Some(bytes), Some(count), Some(misses)) = (
+            self.bandwidth_counter.checked_add(packet.len()),
+            self.packet_counter.checked_add(1),
+            self.unmatched.checked_add(usize::from(unmatched)),
+        ) else {
+            self.invalid = true;
+            return;
+        };
+        self.bandwidth_counter = bytes;
+        self.packet_counter = count;
+        self.unmatched = misses;
     }
+
     pub fn check_if_valid(&self) -> bool {
-        let order_len = self.client_pattern.order_overall_len();
-        let bandwidth_len = self.client_pattern.bandwidth_overall_len();
+        !self.invalid
+            && self.packet_counter as f64 <= self.max_packets
+            && self.bandwidth_counter as f64 <= self.max_bandwidth
+            && self.unmatched as f64 <= self.max_unmatched
+    }
+}
 
-        if order_len != 0 {
-            let max_packets = order_len as f64
-                * (1f64 + self.cfg.packet_count_max_derivation_percent)
-                + self.cfg.packet_count_slack as f64;
-            if self.packet_counter as f64 > max_packets {
-                return false;
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::obfs_data::strategy::UsedPacketSize;
 
-            let max_out_of_pattern = order_len as f64
-                * self.cfg.out_of_pattern_packets_max_ratio_percent
-                + self.cfg.out_of_pattern_packets_slack as f64;
-            if self.out_of_pattern_packet.len() as f64 > max_out_of_pattern {
-                return false;
-            }
+    #[test]
+    fn invalid_config_and_overflow_fail_closed() {
+        let mut cfg = FakeCodecRateLimiterCfg::default();
+        assert!(!FakeCodecRateLimiter::new(cfg.clone()).check_if_valid());
+        cfg.client_pattern
+            .insert_packet(UsedPacketSize {
+                size: 2,
+                repeat_times: 2,
+            })
+            .unwrap();
+        for rate in [f64::NAN, f64::INFINITY, -0.5, f64::MAX] {
+            let mut bad = cfg.clone();
+            bad.bandwidth_max_derivation_percent = rate;
+            assert!(!FakeCodecRateLimiter::new(bad).check_if_valid());
         }
-
-        if bandwidth_len != 0 {
-            let max_bandwidth = bandwidth_len as f64
-                * (1f64 + self.cfg.bandwidth_max_derivation_percent)
-                + self.cfg.bandwidth_slack_bytes as f64;
-            if self.bandwidth_counter as f64 > max_bandwidth {
-                return false;
-            }
+        for index in 0..3 {
+            let mut limiter = FakeCodecRateLimiter::new(cfg.clone());
+            assert!(limiter.check_if_valid());
+            let counters = [
+                &mut limiter.bandwidth_counter,
+                &mut limiter.packet_counter,
+                &mut limiter.unmatched,
+            ];
+            *counters[index] = usize::MAX;
+            limiter.register_client_packet(&[0]);
+            assert!(limiter.invalid);
+            assert!(!limiter.check_if_valid());
         }
-
-        return true;
     }
 }

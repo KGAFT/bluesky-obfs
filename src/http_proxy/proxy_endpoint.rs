@@ -1,7 +1,9 @@
+use crate::Limits;
 use crate::codec::tls_codec::TlsCodec;
 use crate::dbg_log;
 use crate::util::io_util::{
-    EndPointSideChannel, SenderSideChannel, handler_channel, receive_message, send_message,
+    EndPointSideChannel, SenderSideChannel, handler_channel_with_limits, receive_message,
+    send_message,
 };
 use std::io;
 use std::net::SocketAddr;
@@ -18,6 +20,13 @@ pub struct ProxyEndpoint {
 
 impl ProxyEndpoint {
     pub async fn new(destination: String) -> io::Result<(Self, SenderSideChannel)> {
+        Self::with_limits(destination, Limits::default()).await
+    }
+
+    pub async fn with_limits(
+        destination: String,
+        limits: Limits,
+    ) -> io::Result<(Self, SenderSideChannel)> {
         dbg_log!(
             "[FakeCodec DEBUG] starting connect to destination: {}",
             destination
@@ -54,25 +63,26 @@ impl ProxyEndpoint {
             destination
         );
         let connection = connection?;
-        connection.set_nodelay(true)?;
-        let channel = handler_channel();
-        let stop_sig = broadcast::channel(1);
-        let connection_task = tokio::task::spawn(async move {
-            endpoint_main(connection, channel.0, stop_sig.1).await;
-        });
-        Ok((
-            Self {
-                connection_task: Some(connection_task),
-                stop_sig: stop_sig.0,
-            },
-            channel.1,
-        ))
+        Self::from_connection(connection, limits)
     }
 
     pub async fn new_d(destination: SocketAddr) -> io::Result<(Self, SenderSideChannel)> {
-        let connection = TcpStream::connect(destination).await?;
+        Self::new_d_with_limits(destination, Limits::default()).await
+    }
+
+    pub async fn new_d_with_limits(
+        destination: SocketAddr,
+        limits: Limits,
+    ) -> io::Result<(Self, SenderSideChannel)> {
+        Self::from_connection(TcpStream::connect(destination).await?, limits)
+    }
+
+    fn from_connection(
+        connection: TcpStream,
+        limits: Limits,
+    ) -> io::Result<(Self, SenderSideChannel)> {
         connection.set_nodelay(true)?;
-        let channel = handler_channel();
+        let channel = handler_channel_with_limits(&limits);
         let stop_sig = broadcast::channel(1);
         let connection_task = tokio::task::spawn(async move {
             endpoint_main(connection, channel.0, stop_sig.1).await;

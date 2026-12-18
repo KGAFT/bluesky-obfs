@@ -44,7 +44,7 @@ async fn main() -> std::io::Result<()> {
     let emulation = Emulation::Firefox151.into_emulation();
     let patterns = PatternStore::new("cli_pattern.bin", "serv_pattern.bin")
         .load_or_capture(emulation.clone(), format!("{cover_host}:443"), format!("https://{cover_host}/"))
-        .await;
+        .await?;
 
     let users = InMemoryUsers {
         passwords: HashMap::from([("client".to_string(), b"HelloPasswordForHandshake".to_vec())]),

@@ -1,13 +1,14 @@
-use crate::obfs_data::ob_s_type::ObSType::{ClientBegin, ClientHello, PacketContainerB, PacketContainerE, ServerBegin, ServerHello};
+use crate::codec::tls_codec::{TLS_HEADER_LEN, TLS_MAX_RECORD_LEN};
+use crate::obfs_data::ob_s_type::ObSType::{
+    ClientBegin, ClientHello, PacketContainerB, PacketContainerE, ServerBegin, ServerHello,
+};
 use crate::obfs_data::strategy::{ArchivedConnectionPattern, ConnectionPattern};
+use crate::obfs_data::strategy::{SizeError, random_padding};
 use crate::util::rand_util::generate_random_u8_vec;
-use crate::dbg_log;
 use num_enum::TryFromPrimitive;
 use std::any::{Any, TypeId};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
-use the_fourth_utils::rand;
-use the_fourth_utils::rand::RngExt;
 use the_fourth_utils::rkyv::{Archive, Deserialize, Serialize};
 use the_fourth_utils::structures::s_type;
 use the_fourth_utils::structures::s_type::{StrongType, StructureType};
@@ -73,17 +74,16 @@ pub const SERVER_BEGIN: &str = "server begin!";
 
 #[derive(Serialize, Deserialize, Debug, Archive)]
 #[rkyv(crate = the_fourth_utils::rkyv)]
-pub struct MultipathConnect{
+pub struct MultipathConnect {
     pub s_type: ObSType,
-    pub key: Option<u64>
+    pub key: Option<u64>,
 }
 
-
-impl Default for MultipathConnect{
+impl Default for MultipathConnect {
     fn default() -> Self {
-        Self{
+        Self {
             s_type: ObSType::MultipathConnect,
-            key: None
+            key: None,
         }
     }
 }
@@ -113,6 +113,36 @@ pub struct PacketContainer {
     pub s_type: ObSType,
 }
 
+const MAX_WIRE_SIZE: usize = TLS_HEADER_LEN + TLS_MAX_RECORD_LEN;
+
+fn container_padding(
+    packet_len: usize,
+    measure: fn(usize) -> Option<usize>,
+    pattern: &ConnectionPattern,
+    deviation: f64,
+    range: Range<usize>,
+    overhead: usize,
+) -> Result<usize, SizeError> {
+    let base = packet_len
+        .checked_add(overhead)
+        .ok_or(SizeError::Overflow)?;
+    if base > MAX_WIRE_SIZE {
+        return Err(SizeError::RecordTooLarge);
+    }
+    let framing = measure(packet_len).ok_or(SizeError::Framing)?;
+    let min = base.checked_add(framing).ok_or(SizeError::Overflow)?;
+    let target = match pattern.select_packet_size_randomized(min, deviation) {
+        Some(size) => size,
+        None => min
+            .checked_add(random_padding(range)?)
+            .ok_or(SizeError::Overflow)?,
+    };
+    if target > MAX_WIRE_SIZE {
+        return Err(SizeError::RecordTooLarge);
+    }
+    Ok(target - min)
+}
+
 impl PacketContainer {
     pub fn new() -> Self {
         Self {
@@ -122,19 +152,19 @@ impl PacketContainer {
         }
     }
 
-    pub fn new_with_specified_padding_size(padding_size: usize) -> Self {
-        let padding = generate_random_u8_vec(padding_size);
-        let mut res = Self::new();
-        res.padding = padding;
-        res
+    pub fn new_with_specified_padding_size(padding_size: usize) -> Result<Self, SizeError> {
+        let framing = Self::container_overhead(0).ok_or(SizeError::Framing)?;
+        if padding_size > MAX_WIRE_SIZE.saturating_sub(framing) {
+            return Err(SizeError::RecordTooLarge);
+        }
+        Ok(Self {
+            padding: generate_random_u8_vec(padding_size),
+            ..Self::new()
+        })
     }
 
-    pub fn new_with_random_padding(padding_size: Range<usize>) -> Self {
-        let mut res = Self::new();
-        let mut rng = rand::rng();
-        let len = rng.random_range(padding_size.clone());
-        res.padding = generate_random_u8_vec(len);
-        res
+    pub fn new_with_random_padding(padding_size: Range<usize>) -> Result<Self, SizeError> {
+        Self::new_with_specified_padding_size(random_padding(padding_size)?)
     }
 
     /// Serialization overhead the container itself adds, measured rather than
@@ -169,30 +199,22 @@ impl PacketContainer {
         max_derivation_percent: f64,
         padding_size: Range<usize>,
         wire_overhead: usize,
-    ) -> Self {
-        let overhead = Self::container_overhead(data.len()).unwrap_or(0) + wire_overhead;
-        let min_wire_len = data.len() + overhead;
-
-        let padding_len =
-            match pattern.select_packet_size_randomized(min_wire_len, max_derivation_percent) {
-                Some(target_wire_len) => {
-                    dbg_log!(
-                        "Targeting wire size {} for base size {}",
-                        target_wire_len,
-                        data.len()
-                    );
-                    // Candidates are always >= min_wire_len, so this cannot wrap.
-                    target_wire_len - min_wire_len
-                }
-                None => rand::rng().random_range(padding_size),
-            };
-
-        let mut container = Self::new_with_specified_padding_size(padding_len);
-        container.packet = data;
-        container
+    ) -> Result<Self, SizeError> {
+        let padding_len = container_padding(
+            data.len(),
+            Self::container_overhead,
+            pattern,
+            max_derivation_percent,
+            padding_size,
+            wire_overhead,
+        )?;
+        Ok(Self {
+            padding: generate_random_u8_vec(padding_len),
+            packet: data,
+            ..Self::new()
+        })
     }
 }
-
 
 #[derive(Serialize, Deserialize, Debug, Archive)]
 #[rkyv(crate = the_fourth_utils::rkyv)]
@@ -211,19 +233,19 @@ impl PacketContainerBytes {
         }
     }
 
-    pub fn new_with_specified_padding_size(padding_size: usize) -> Self {
-        let padding = generate_random_u8_vec(padding_size);
-        let mut res = Self::new();
-        res.padding = padding;
-        res
+    pub fn new_with_specified_padding_size(padding_size: usize) -> Result<Self, SizeError> {
+        let framing = Self::container_overhead(0).ok_or(SizeError::Framing)?;
+        if padding_size > MAX_WIRE_SIZE.saturating_sub(framing) {
+            return Err(SizeError::RecordTooLarge);
+        }
+        Ok(Self {
+            padding: generate_random_u8_vec(padding_size),
+            ..Self::new()
+        })
     }
 
-    pub fn new_with_random_padding(padding_size: Range<usize>) -> Self {
-        let mut res = Self::new();
-        let mut rng = rand::rng();
-        let len = rng.random_range(padding_size.clone());
-        res.padding = generate_random_u8_vec(len);
-        res
+    pub fn new_with_random_padding(padding_size: Range<usize>) -> Result<Self, SizeError> {
+        Self::new_with_specified_padding_size(random_padding(padding_size)?)
     }
 
     /// See [`PacketContainer::container_overhead`].
@@ -240,19 +262,20 @@ impl PacketContainerBytes {
         max_derivation_percent: f64,
         padding_size: Range<usize>,
         wire_overhead: usize,
-    ) -> Self {
-        let overhead = Self::container_overhead(data.len()).unwrap_or(0) + wire_overhead;
-        let min_wire_len = data.len() + overhead;
-
-        let padding_len =
-            match pattern.select_packet_size_randomized(min_wire_len, max_derivation_percent) {
-                Some(target_wire_len) => target_wire_len - min_wire_len,
-                None => rand::rng().random_range(padding_size),
-            };
-
-        let mut container = Self::new_with_specified_padding_size(padding_len);
-        container.packet = data;
-        container
+    ) -> Result<Self, SizeError> {
+        let padding_len = container_padding(
+            data.len(),
+            Self::container_overhead,
+            pattern,
+            max_derivation_percent,
+            padding_size,
+            wire_overhead,
+        )?;
+        Ok(Self {
+            padding: generate_random_u8_vec(padding_len),
+            packet: data,
+            ..Self::new()
+        })
     }
 }
 
@@ -381,3 +404,28 @@ impl ServerBeginStruct {
     }
 }
 
+#[test]
+fn bounds_padding_before_allocation() {
+    for size in [MAX_WIRE_SIZE, usize::MAX] {
+        assert!(PacketContainer::new_with_specified_padding_size(size).is_err());
+        assert!(PacketContainerBytes::new_with_specified_padding_size(size).is_err());
+    }
+    assert!(PacketContainer::new_with_random_padding(5..5).is_err());
+    assert!(PacketContainerBytes::new_with_random_padding(0..0).is_err());
+    let pattern = ConnectionPattern::new();
+    assert_eq!(
+        container_padding(0, |_| None, &pattern, 0.0, 0..1, 0),
+        Err(SizeError::Framing)
+    );
+    assert!(PacketContainer::wrap_existing_data(vec![1], &pattern, 0.0, 0..1, usize::MAX).is_err());
+    assert!(
+        PacketContainerBytes::wrap_existing_data(
+            Bytes::new(),
+            &pattern,
+            0.0,
+            MAX_WIRE_SIZE..MAX_WIRE_SIZE + 1,
+            0
+        )
+        .is_err()
+    );
+}

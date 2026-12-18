@@ -1,5 +1,9 @@
-use nom::Err as NomErr;
-use tls_parser::{parse_tls_record_header, TlsRecordHeader};
+use crate::Limits;
+use crate::codec::tls_codec::{TLS_HEADER_LEN, TLS_MAX_CIPHERTEXT_LEN};
+use tls_parser::{
+    TlsRecordHeader, parse_tls_handshake_client_hello, parse_tls_handshake_server_hello,
+    parse_tls_record_header,
+};
 
 /// An owned, fully reassembled TLS record.
 #[derive(Debug, Clone)]
@@ -28,251 +32,234 @@ pub enum TlsInspectorState {
 
 pub struct TlsRecordReassembler {
     direction: TlsDirection,
+    max_hello: usize,
 
-    /// Bytes received but not yet consumed as complete TLS records.
     buf: Vec<u8>,
-
-    /// Header + total record length of the record currently being
-    /// assembled.
-    pending: Option<(TlsRecordHeader, usize)>,
-
+    hello: Vec<u8>,
+    pending: Vec<TlsRecord>,
     state: TlsInspectorState,
-
-    /// True until the first complete TLS record has been processed.
-    first_record: bool,
 }
 
 impl TlsRecordReassembler {
     pub fn new(direction: TlsDirection) -> Self {
+        Self::with_limits(direction, Limits::default())
+    }
+
+    pub fn with_limits(direction: TlsDirection, limits: Limits) -> Self {
         Self {
             direction,
+            max_hello: limits.tls_hello_bytes,
             buf: Vec::new(),
-            pending: None,
+            hello: Vec::new(),
+            pending: Vec::new(),
             state: TlsInspectorState::Detecting,
-            first_record: true,
         }
     }
 
     pub fn direction(&self) -> TlsDirection {
         self.direction
     }
-
     pub fn state(&self) -> TlsInspectorState {
         self.state
     }
-
     pub fn is_tls(&self) -> bool {
         self.state == TlsInspectorState::ConfirmedTls
     }
-
     pub fn is_not_tls(&self) -> bool {
         self.state == TlsInspectorState::NotTls
     }
 
-    /// Feed bytes from one direction of the TCP stream.
-    ///
-    /// IMPORTANT:
-    ///
-    /// The first bytes passed to this inspector must be the first
-    /// application bytes of the corresponding TLS direction.
-    ///
-    /// The inspector NEVER searches for a TLS record at an arbitrary
-    /// offset. The first record must start at buf[0].
-    pub fn inspect_bytes(&mut self, data: &[u8]) -> Vec<TlsRecord> {
-        if self.state == TlsInspectorState::NotTls {
-            return Vec::new();
-        }
-
-        self.buf.extend_from_slice(data);
-
+    /// Start at the first byte of this direction. Hold the initial records
+    /// until a complete Hello confirms the stream, then return them in order.
+    pub fn inspect_bytes(&mut self, mut data: &[u8]) -> Vec<TlsRecord> {
         let mut records = Vec::new();
-
-        loop {
-            let (header, total_len) = match self.pending.clone() {
-                Some(pending) => pending,
-
-                None => {
-                    // TLS record header is exactly 5 bytes.
-                    if self.buf.len() < 5 {
-                        break;
-                    }
-
-                    let (_, header) = match parse_tls_record_header(&self.buf) {
-                        Ok(result) => result,
-
-                        Err(NomErr::Incomplete(_)) => {
-                            // Defensive. We already have >= 5 bytes.
-                            break;
-                        }
-
-                        Err(_) => {
-                            // Because we know that this inspector starts at
-                            // the beginning of the stream, there is no reason
-                            // to search further into the buffer.
-                            self.mark_not_tls();
-                            break;
-                        }
-                    };
-
-                    // Do not trust the advertised length until the header
-                    // itself passes sanity checks.
-                    if !Self::plausible_record_header(&header) {
-                        self.mark_not_tls();
-                        break;
-                    }
-
-                    let total_len = 5 + header.len as usize;
-
-                    self.pending = Some((header.clone(), total_len));
-
-                    (header, total_len)
-                }
-            };
-
-            // Header is known, but the complete TLS record hasn't arrived.
-            if self.buf.len() < total_len {
-                break;
-            }
-
-            let payload = self.buf[5..total_len].to_vec();
-
-            // The first complete record is used to validate that this
-            // direction actually belongs to a TLS connection.
-            if self.first_record {
-                if !self.validate_first_record(&header, &payload) {
-                    self.mark_not_tls();
+        while !data.is_empty() && !self.is_not_tls() {
+            if self.buf.len() < TLS_HEADER_LEN
+                && (!self.buf.is_empty() || data.len() < TLS_HEADER_LEN)
+            {
+                self.fill(&mut data, TLS_HEADER_LEN);
+                if self.buf.len() < TLS_HEADER_LEN {
                     break;
                 }
+            }
+            let source = if self.buf.is_empty() { data } else { &self.buf };
+            let Ok((_, header)) = parse_tls_record_header(source) else {
+                self.mark_not_tls();
+                break;
+            };
+            let size = usize::from(header.len);
+            if !matches!(header.record_type.0, 20..=23)
+                || !matches!(header.version.0, 0x0301..=0x0303)
+                || size > TLS_MAX_CIPHERTEXT_LEN
+                || (!self.is_tls() && (header.record_type.0 != 22 || size == 0 || size > 16_384))
+            {
+                self.mark_not_tls();
+                break;
+            }
+            let total = TLS_HEADER_LEN + size;
+            let payload = if self.buf.is_empty() && data.len() >= total {
+                let (record, rest) = data.split_at(total);
+                data = rest;
+                record[TLS_HEADER_LEN..].to_vec()
+            } else {
+                self.fill(&mut data, total);
+                if self.buf.len() < total {
+                    break;
+                }
+                let payload = self.buf[TLS_HEADER_LEN..].to_vec();
+                self.buf.clear();
+                payload
+            };
 
-                self.first_record = false;
-                self.state = TlsInspectorState::ConfirmedTls;
+            let record = TlsRecord { header, payload };
+            if self.is_tls() {
+                records.push(record);
+                continue;
             }
 
-            records.push(TlsRecord {
-                header,
-                payload,
-            });
-
-            // Remove exactly one complete TLS record.
-            self.buf.drain(0..total_len);
-            self.pending = None;
-
-            // If more complete records are already buffered, process them
-            // immediately.
+            // Only the first handshake message needs assembly. A record
+            // can also contain subsequent messages beyond the Hello budget.
+            let take = record.payload.len().min(self.max_hello - self.hello.len());
+            self.hello.extend_from_slice(&record.payload[..take]);
+            self.pending.push(record);
+            if self.hello.len() < 4 {
+                continue;
+            }
+            let required =
+                4 + u32::from_be_bytes([0, self.hello[1], self.hello[2], self.hello[3]]) as usize;
+            let expected = match self.direction {
+                TlsDirection::ClientToServer => 1,
+                TlsDirection::ServerToClient => 2,
+            };
+            if required > self.max_hello || self.hello[0] != expected {
+                self.mark_not_tls();
+                break;
+            }
+            if self.hello.len() < required {
+                continue;
+            }
+            let body = &self.hello[4..required];
+            let valid =
+                match self.direction {
+                    TlsDirection::ClientToServer => parse_tls_handshake_client_hello(body)
+                        .is_ok_and(|(rest, hello)| {
+                            rest.is_empty()
+                                && !hello.ciphers.is_empty()
+                                && !hello.comp.is_empty()
+                                && matches!(hello.version.0, 0x0301..=0x0303)
+                        }),
+                    TlsDirection::ServerToClient => parse_tls_handshake_server_hello(body)
+                        .is_ok_and(|(rest, _)| rest.is_empty()),
+                };
+            if !valid {
+                self.mark_not_tls();
+                break;
+            }
+            self.state = TlsInspectorState::ConfirmedTls;
+            self.hello = Vec::new();
+            records = std::mem::take(&mut self.pending);
         }
-
         records
     }
 
-    /// Validate a TLS record header without trying to determine whether
-    /// the complete stream is TLS.
-    fn plausible_record_header(header: &TlsRecordHeader) -> bool {
-        // TLS record content types:
-        //
-        // 20 = ChangeCipherSpec
-        // 21 = Alert
-        // 22 = Handshake
-        // 23 = ApplicationData
-        let valid_type = matches!(header.record_type.0, 20 | 21 | 22 | 23);
-
-        // TLS 1.0 .. TLS 1.3 legacy record versions.
-        //
-        // TLS 1.3 still uses 0x0303 in the record layer.
-        let valid_version = matches!(header.version.0, 0x0301..=0x0303);
-
-        // Maximum TLS record payload:
-        //
-        // TLS 1.2 plaintext: 2^14
-        // TLS 1.3 ciphertext: 2^14 + 256
-        let valid_length = (header.len as usize) <= 16_640;
-
-        valid_type && valid_version && valid_length
-    }
-
-    /// Direction-aware validation of the first record.
-    fn validate_first_record(
-        &self,
-        header: &TlsRecordHeader,
-        payload: &[u8],
-    ) -> bool {
-        match self.direction {
-            TlsDirection::ClientToServer => {
-                Self::is_client_hello(header, payload)
-            }
-
-            TlsDirection::ServerToClient => {
-                Self::is_server_hello(header, payload)
-            }
-        }
-    }
-
-
-    fn is_client_hello(
-        header: &TlsRecordHeader,
-        payload: &[u8],
-    ) -> bool {
-        // Handshake record.
-        if header.record_type.0 != 22 {
-            return false;
-        }
-
-        // TLS handshake header.
-        if payload.len() < 4 {
-            return false;
-        }
-
-        // ClientHello.
-        if payload[0] != 0x01 {
-            return false;
-        }
-
-        let handshake_len =
-            ((payload[1] as usize) << 16)
-                | ((payload[2] as usize) << 8)
-                | (payload[3] as usize);
-
-        // The complete handshake message must fit in this record.
-        4usize
-            .checked_add(handshake_len)
-            .is_some_and(|required| required <= payload.len())
-    }
-
-    /// Check whether a record begins with a ServerHello handshake.
-    ///
-    /// ServerHello = 0x02
-    fn is_server_hello(
-        header: &TlsRecordHeader,
-        payload: &[u8],
-    ) -> bool {
-        // Handshake record.
-        if header.record_type.0 != 22 {
-            return false;
-        }
-
-        // TLS handshake header.
-        if payload.len() < 4 {
-            return false;
-        }
-
-        // ServerHello.
-        if payload[0] != 0x02 {
-            return false;
-        }
-
-        let handshake_len =
-            ((payload[1] as usize) << 16)
-                | ((payload[2] as usize) << 8)
-                | (payload[3] as usize);
-
-        // The complete handshake message must fit in this record.
-        4usize
-            .checked_add(handshake_len)
-            .is_some_and(|required| required <= payload.len())
+    fn fill(&mut self, data: &mut &[u8], total: usize) {
+        let n = (total - self.buf.len()).min(data.len());
+        self.buf.extend_from_slice(&data[..n]);
+        *data = &data[n..];
     }
 
     fn mark_not_tls(&mut self) {
         self.state = TlsInspectorState::NotTls;
-        self.pending = None;
-        self.buf.clear();
+        self.buf = Vec::new();
+        self.hello = Vec::new();
+        self.pending = Vec::new();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn record(kind: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![kind, 3, 3];
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn hello(client: bool) -> Vec<u8> {
+        let mut bytes = vec![if client { 1 } else { 2 }, 0, 0, 0, 3, 3];
+        bytes.extend([0; 33]); // random and an empty session ID
+        if client {
+            bytes.extend([0, 2, 0, 47, 1, 0]);
+        } else {
+            bytes.extend([0, 47, 0]);
+        }
+        bytes[3] = (bytes.len() - 4) as u8;
+        bytes
+    }
+
+    #[test]
+    fn custom_limit_applies_to_the_first_hello_across_records() {
+        let bytes = hello(true);
+        for size in [bytes.len() - 1, bytes.len()] {
+            let limits = crate::MemoryLimits {
+                tls_hello_bytes: size,
+                ..Default::default()
+            }
+            .build()
+            .unwrap();
+            let mut parser =
+                TlsRecordReassembler::with_limits(TlsDirection::ClientToServer, limits);
+            parser.inspect_bytes(&record(22, &bytes[..2]));
+            let mut rest = bytes[2..].to_vec();
+            rest.extend_from_slice(&[14, 0, 0, 0]);
+            parser.inspect_bytes(&record(22, &rest));
+            assert_eq!(parser.is_tls(), size == bytes.len());
+            assert_eq!(parser.is_not_tls(), size < bytes.len());
+        }
+    }
+
+    #[test]
+    fn reassembles_fragmented_handshake_and_batched_records() {
+        for direction in [TlsDirection::ClientToServer, TlsDirection::ServerToClient] {
+            let mut parser = TlsRecordReassembler::new(direction);
+            let hello = hello(direction == TlsDirection::ClientToServer);
+            let first = record(22, &hello[..2]);
+            for byte in first {
+                assert!(parser.inspect_bytes(&[byte]).is_empty());
+            }
+            assert_eq!(parser.state(), TlsInspectorState::Detecting);
+            let mut batch = record(22, &hello[2..]);
+            batch.extend(record(23, &[1; 18432]));
+            batch.extend(record(23, &[2]).repeat(5000));
+            let out = parser.inspect_bytes(&batch);
+            assert!(parser.is_tls());
+            assert_eq!(out.len(), 5003);
+            assert_eq!(out[2].payload.len(), 18432);
+            assert!(parser.buf.capacity() < 64);
+            parser.inspect_bytes(&record(23, &[0; 18433]));
+            assert!(parser.is_not_tls());
+        }
+    }
+
+    #[test]
+    fn rejects_bad_hellos_and_drops_storage() {
+        for payload in [
+            vec![1, 0, 0, 0],
+            vec![1, 0, 0, 1, 1],
+            hello(false),
+            vec![1, 255, 255, 255],
+        ] {
+            let mut parser = TlsRecordReassembler::new(TlsDirection::ClientToServer);
+            let mut batch = record(22, &payload);
+            batch.resize(1 << 20, 0);
+            parser.inspect_bytes(&batch[..3]);
+            assert!(parser.inspect_bytes(&batch[3..]).is_empty());
+            assert!(parser.is_not_tls());
+            assert_eq!(
+                parser.buf.capacity() + parser.hello.capacity() + parser.pending.capacity(),
+                0
+            );
+        }
     }
 }

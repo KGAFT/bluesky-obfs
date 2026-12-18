@@ -50,7 +50,7 @@ fn env_or(key: &str, default: &str) -> String {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::io::Result<()> {
     let server = std::env::var("SERVER").expect("set SERVER=host:port");
     let local_port: u16 = env_or("LOCAL_PROXY_PORT", "9985").parse().expect("LOCAL_PROXY_PORT");
     let cover_host = env_or("COVER_HOST", "www.example.com");
@@ -59,7 +59,7 @@ async fn main() {
     let emulation = Emulation::Firefox151.into_emulation();
     let patterns = PatternStore::new("cli_pattern.bin", "serv_pattern.bin")
         .load_or_capture(emulation.clone(), format!("{cover_host}:443"), format!("https://{cover_host}/"))
-        .await;
+        .await?;
 
     let cfg = FakeCodecCfg {
         pattern: patterns.client,

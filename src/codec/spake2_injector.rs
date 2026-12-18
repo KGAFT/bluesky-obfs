@@ -3,7 +3,7 @@ use crate::codec::fake_codec::{
 };
 use crate::codec::fake_codec_limiter::FakeCodecRateLimiter;
 use crate::codec::spake2_injector::Spake2State::FirstPartNegotiated;
-use crate::codec::tls_codec::{TLS_HEADER_LEN, TLS_MAX_RECORD_LEN};
+use crate::codec::tls_codec::{TLS_HEADER_LEN, TLS_MAX_RECORD_LEN, TLS_MAX_CIPHERTEXT_LEN};
 use crate::dbg_log;
 use crate::obfs_data::ob_s_type::{
     ClientBeginStruct, ClientHelloStruct, PacketContainer, ServerBeginStruct, ServerHelloStruct,
@@ -14,7 +14,9 @@ use crate::util::crypt_util::{AES_GCM_OVERHEAD, aes256_gcm_decrypt, aes256_gcm_e
 use crate::util::rand_util::generate_random_u8_vec;
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use std::mem;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use hmac::{Hmac, KeyInit, Mac};
+use the_fourth_utils::sha2::Sha256;
 use the_fourth_utils::rand;
 use the_fourth_utils::rand::{RngExt, random_range};
 use the_fourth_utils::structures::s_type;
@@ -39,6 +41,8 @@ pub enum FirstPartSpake2 {
 }
 
 pub enum Spake2State {
+    /// Terminal. A rejected exchange cannot be retried on this injector.
+    Failed,
     Begin,
     FirstPartNegotiated(FirstPartSpake2),
     SecondPartNegotiated(Vec<u8>),
@@ -84,6 +88,8 @@ pub struct Spake2Injector {
     base_tls_header: Option<Vec<u8>>,
     /// Set when the rate limiter rejected a record.
     rate_limited: bool,
+    known_identity: bool,
+    pub(crate) client_confirmed: bool,
     /// Accumulates as the hello exchange progresses; complete once both auth
     /// elements have been seen. Feeds the confirmation tags and the tunnel keys.
     transcript: HandshakeTranscript,
@@ -110,6 +116,8 @@ impl Spake2Injector {
             rate_limiter,
             base_tls_header: None,
             rate_limited: false,
+            known_identity: true,
+            client_confirmed: false,
             transcript: HandshakeTranscript::default(),
         }
     }
@@ -165,10 +173,11 @@ impl Spake2Injector {
         let Some(expected) = self.peer_confirm_tag() else {
             return false;
         };
-        constant_time_eq(&expected, presented)
+        constant_time_eq(&expected, presented) & self.known_identity
     }
 
     pub async fn on_remote_packet(&mut self, data: Bytes) -> Option<Bytes> {
+        record_payload(&data)?;
         match &self.cfg.credentials {
             CredentialsSide::Server(_) => self.on_server_side_remote_packet(data).await,
             CredentialsSide::Client(_) => self.on_client_side_remote_packet(data).await,
@@ -176,6 +185,7 @@ impl Spake2Injector {
     }
 
     pub async fn on_local_packet(&mut self, data: Bytes) -> Option<Bytes> {
+        record_payload(&data)?;
         match &self.cfg.credentials {
             CredentialsSide::Server(_) => self.on_server_side_local_packet(data).await,
             CredentialsSide::Client(_) => self.on_client_side_local_packet(data).await,
@@ -190,24 +200,14 @@ impl Spake2Injector {
     }
 
     pub async fn probe_packet_after_handshake(&mut self, data: Bytes) -> bool {
-        match &self.cfg.credentials {
-            CredentialsSide::Server(_) => {
-                self.probe_on_server_side_packet_after_handshake(data).await
-            }
-            CredentialsSide::Client(_) => {
-                self.probe_on_client_side_packet_after_handshake(data).await
-            }
+        let Some(payload) = record_payload(&data) else { return false };
+        if !is_application_data(&data) {
+            return false;
         }
-    }
-
-    async fn probe_on_server_side_packet_after_handshake(&mut self, data: Bytes) -> bool {
-        self.probe_for_client_begin(&data.as_ref()[TLS_HEADER_LEN..])
-            .await
-    }
-
-    async fn probe_on_client_side_packet_after_handshake(&mut self, data: Bytes) -> bool {
-        self.probe_for_server_begin(&data.as_ref()[TLS_HEADER_LEN..])
-            .await
+        match &self.cfg.credentials {
+            CredentialsSide::Server(_) => self.probe_for_client_begin(payload).await,
+            CredentialsSide::Client(_) => self.probe_for_server_begin(payload).await,
+        }
     }
 
     async fn server_packet_after_handshake(&mut self) -> Option<Bytes> {
@@ -227,6 +227,7 @@ impl Spake2Injector {
     async fn on_server_side_local_packet(&mut self, data: Bytes) -> Option<Bytes> {
         let is_app = is_application_data(&data);
         match &self.state {
+            Spake2State::Failed => None,
             Spake2State::Begin => {
                 if is_app {
                     self.tx_counter += 1;
@@ -236,34 +237,25 @@ impl Spake2Injector {
                 }
                 Some(data)
             }
-            Spake2State::FirstPartNegotiated(fp) => {
-                if is_app && self.tx_counter >= self.target_packet {
-                    self.tx_counter += 1;
-                    match fp {
-                        FirstPartSpake2::Client(_) => None,
-                        FirstPartSpake2::Server(hello) => {
-                            let res =
-                                Self::inject_server_message(&self.cfg, hello, data.to_vec()).await;
-                            if res.is_none() {
-                                self.state = Spake2State::Begin;
-                                return Some(data);
-                            }
-                            let res = res.unwrap();
-                            let finished = res.1.finish(hello.auth_data.as_slice()).ok()?;
-
-                            self.transcript.server_auth = res.2;
-                            self.state = Spake2State::SecondPartNegotiated(finished);
-                            Some(Bytes::from(res.0))
-                        }
-                    }
-                } else {
-		    
-                    if is_app {
-                        self.tx_counter += 1;
-
-		    }
-                    Some(data)
+            Spake2State::FirstPartNegotiated(_) => {
+                if !is_app || self.tx_counter < self.target_packet {
+                    self.tx_counter += usize::from(is_app);
+                    return Some(data);
                 }
+                self.tx_counter += 1;
+                // Consume the hello before lookup so failure or cancellation
+                // cannot repeat the work on a later record.
+                let FirstPartNegotiated(FirstPartSpake2::Server(hello)) =
+                    mem::replace(&mut self.state, Spake2State::Failed)
+                else {
+                    return None;
+                };
+                let (packet, shared, auth, known) =
+                    Self::inject_server_message(&self.cfg, &hello, data.to_vec()).await?;
+                self.known_identity = known;
+                self.transcript.server_auth = auth;
+                self.state = Spake2State::SecondPartNegotiated(shared);
+                Some(Bytes::from(packet))
             }
             Spake2State::SecondPartNegotiated(_) => {
                 if is_app {
@@ -279,6 +271,7 @@ impl Spake2Injector {
         let is_app = is_application_data(&data);
 
         match &self.state {
+            Spake2State::Failed => None,
             Spake2State::Begin => {
                 if is_app {
                     self.rx_counter += 1;
@@ -339,6 +332,7 @@ impl Spake2Injector {
                         .probe_for_client_begin(&data.as_ref()[TLS_HEADER_LEN..])
                         .await
                     {
+                        self.client_confirmed = true;
                         return None;
                     }
                     if !self.limiter_accepts(data.as_ref()) {
@@ -367,6 +361,7 @@ impl Spake2Injector {
     async fn on_client_side_local_packet(&mut self, data: Bytes) -> Option<Bytes> {
         let is_app = is_application_data(&data);
         match &self.state {
+            Spake2State::Failed => None,
             Spake2State::Begin => {
                 if is_app && self.tx_counter >= self.target_packet {
                     self.tx_counter += 1;
@@ -406,6 +401,7 @@ impl Spake2Injector {
     async fn on_client_side_remote_packet(&mut self, data: Bytes) -> Option<Bytes> {
         let is_app = is_application_data(&data);
         match &mut self.state {
+            Spake2State::Failed => None,
             Spake2State::Begin => {
                 if is_app {
                     self.rx_counter += 1;
@@ -424,7 +420,9 @@ impl Spake2Injector {
                         let FirstPartSpake2::Client(spake) = spake else {
                             return None;
                         };
-                        let result = spake.take()?.finish(hello.auth_data.as_slice()).ok()?;
+                        let pending = spake.take();
+                        self.state = Spake2State::Failed;
+                        let result = pending?.finish(hello.auth_data.as_slice()).ok()?;
                         // Completes the transcript on this side; the client half
                         // was recorded when the hello was built.
                         self.transcript.server_auth = hello.auth_data;
@@ -531,7 +529,7 @@ impl Spake2Injector {
             cfg.max_adjusted_padding_derivation_percent,
             cfg.message_padding_size.clone(),
             HANDSHAKE_WIRE_OVERHEAD,
-        );
+        ).ok()?;
 
         let data = match s_type::to_bytes(&container) {
             Some(d) => d.to_vec(),
@@ -582,7 +580,7 @@ impl Spake2Injector {
         cfg: &FakeCodecCfg,
         client_hello: &ClientHelloStruct,
         original_packet: Vec<u8>,
-    ) -> Option<(Vec<u8>, Spake2<Ed25519Group>, Vec<u8>)> {
+    ) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>, bool)> {
         dbg_log!("[FakeCodec DEBUG] inject_server_message: Starting");
         let mut tls_header = (&original_packet[..TLS_HEADER_LEN]).to_vec();
 
@@ -625,6 +623,7 @@ impl Spake2Injector {
             }
         };
 
+        let shared = server_auth.1.finish(&client_hello.auth_data).ok()?;
         server_msg.auth_data = server_auth.0;
         let server_auth_data = server_msg.auth_data.clone();
 
@@ -644,7 +643,7 @@ impl Spake2Injector {
             cfg.max_adjusted_padding_derivation_percent,
             cfg.message_padding_size.clone(),
             HANDSHAKE_WIRE_OVERHEAD,
-        );
+        ).ok()?;
 
         let data = match s_type::to_bytes(&container) {
             Some(d) => d.to_vec(),
@@ -687,7 +686,7 @@ impl Spake2Injector {
             "[FakeCodec DEBUG] inject_server_message: Success, final packet len: {}",
             tls_header.len()
         );
-        Some((tls_header, server_auth.1, server_auth_data))
+        Some((tls_header, shared, server_auth_data, server_auth.2))
     }
 
     pub(crate) async fn make_client_begin_msg(
@@ -705,7 +704,7 @@ impl Spake2Injector {
             cfg.max_adjusted_padding_derivation_percent,
             cfg.message_padding_size.clone(),
             HANDSHAKE_WIRE_OVERHEAD,
-        );
+        ).ok()?;
 
         let data = match s_type::to_bytes(&container) {
             Some(d) => d.to_vec(),
@@ -760,7 +759,7 @@ impl Spake2Injector {
             cfg.max_adjusted_padding_derivation_percent,
             cfg.message_padding_size.clone(),
             HANDSHAKE_WIRE_OVERHEAD,
-        );
+        ).ok()?;
 
         let data = match s_type::to_bytes(&container) {
             Some(d) => d.to_vec(),
@@ -947,20 +946,17 @@ impl Spake2Injector {
         server_id: &[u8],
         client_id: String,
         time_in_message: u64,
-    ) -> Option<(Vec<u8>, Spake2<Ed25519Group>)> {
-        let password = match cred_provider
-            .get_client_password(&client_id, time_in_message)
-            .await
-        {
-            Some(p) => p,
-            None => {
-                dbg_log!(
-                    "[FakeCodec DEBUG] make_spake2_server_initial: get_client_password returned None for client_id: {}",
-                    client_id
-                );
-                return None;
-            }
-        };
+    ) -> Option<(Vec<u8>, Spake2<Ed25519Group>, bool)> {
+        // Do the same local work and send a normal reply on a credential miss.
+        // Never allow a synthetic credential to authenticate, even if a peer
+        // were to produce a matching confirmation tag.
+        static SECRET: LazyLock<[u8; 32]> = LazyLock::new(rand::random);
+        let mut mac = Hmac::<Sha256>::new_from_slice(&*SECRET).ok()?;
+        mac.update(client_id.as_bytes());
+        let fallback = mac.finalize().into_bytes().to_vec();
+        let found = cred_provider.get_client_password(&client_id, time_in_message).await;
+        let known = found.is_some();
+        let password = found.unwrap_or(fallback);
         let client_identity = client_id.as_bytes();
         let (spake, outbound_msg) = Spake2::<Ed25519Group>::start_b(
             &Password::new(password),
@@ -968,7 +964,7 @@ impl Spake2Injector {
             &Identity::new(server_id),
         );
         dbg_log!("[FakeCodec DEBUG] make_spake2_server_initial: SPAKE2 start_b successful");
-        Some((outbound_msg, spake))
+        Some((outbound_msg, spake, known))
     }
 
     async fn encrypt_message_with_pub_key(msg: &[u8], key: &[u8]) -> Option<Vec<u8>> {
@@ -1038,5 +1034,82 @@ impl Spake2Injector {
 const TLS_CONTENT_TYPE_APPLICATION_DATA: u8 = 0x17;
 
 pub fn is_application_data(data: &[u8]) -> bool {
-    data.first() == Some(&TLS_CONTENT_TYPE_APPLICATION_DATA)
+    data.first() == Some(&TLS_CONTENT_TYPE_APPLICATION_DATA) && record_payload(data).is_some()
+}
+
+fn record_payload(data: &[u8]) -> Option<&[u8]> {
+    let header = data.get(..TLS_HEADER_LEN)?;
+    let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+    if len > TLS_MAX_CIPHERTEXT_LEN || data.len() != TLS_HEADER_LEN + len {
+        return None;
+    }
+    Some(&data[TLS_HEADER_LEN..])
+}
+
+#[test]
+fn rejects_short_and_mismatched_application_records() {
+    let frame = [23, 3, 3, 0, 1, 42];
+    for n in 0..frame.len() {
+        assert!(!is_application_data(&frame[..n]));
+    }
+    assert!(is_application_data(&frame));
+    assert!(!is_application_data(&[23, 3, 3, 0, 0, 42]));
+    let mut oversized = vec![23, 3, 3, 255, 255];
+    oversized.resize(TLS_HEADER_LEN + u16::MAX as usize, 0);
+    assert!(!is_application_data(&oversized));
+}
+
+#[tokio::test]
+async fn rejected_spake_elements_end_the_exchange() {
+    use crate::codec::fake_codec::test_config;
+    let mut server = Spake2Injector::new(test_config());
+    let mut hello = ClientHelloStruct::new();
+    hello.login = "client".into();
+    server.state = FirstPartNegotiated(FirstPartSpake2::Server(hello));
+    server.target_packet = 0;
+    let record = Bytes::from_static(&[23, 3, 3, 0, 1, 0]);
+    assert!(server.on_local_packet(record.clone()).await.is_none());
+    assert!(matches!(server.state(), Spake2State::Failed));
+    assert!(server.on_local_packet(record).await.is_none());
+
+    let mut cfg = test_config();
+    let credentials = Arc::new(crate::tests::TestClientCredProvider {});
+    let (_, spake) = Spake2Injector::make_spake2_client_initial(credentials.clone(), &cfg.server_id)
+        .await.unwrap();
+    cfg.credentials = CredentialsSide::Client(credentials);
+    let mut container = PacketContainer::new();
+    container.packet = s_type::to_vec(&ServerHelloStruct::new()).unwrap();
+    let encrypted = aes256_gcm_encrypt(&cfg.public_password, &s_type::to_vec(&container).unwrap()).unwrap();
+    let mut frame = vec![23, 3, 3];
+    frame.extend_from_slice(&(encrypted.len() as u16).to_be_bytes());
+    frame.extend(encrypted);
+    let mut client = Spake2Injector::new(cfg);
+    client.state = FirstPartNegotiated(FirstPartSpake2::Client(Some(spake)));
+    assert!(client.on_remote_packet(frame.into()).await.is_none());
+    assert!(matches!(client.state(), Spake2State::Failed));
+}
+
+#[tokio::test]
+async fn credential_miss_replies_but_cannot_confirm() {
+    use crate::codec::fake_codec::test_config;
+    let mut lengths = Vec::new();
+    for login in ["client", "absent"] {
+        let mut server = Spake2Injector::new(test_config());
+        let (_, auth) = Spake2::<Ed25519Group>::start_a(
+            &Password::new(b"dummy"), &Identity::new(login.as_bytes()), &Identity::new(b"test"),
+        );
+        let mut hello = ClientHelloStruct::new();
+        hello.login = login.into();
+        hello.auth_data = auth;
+        server.state = FirstPartNegotiated(FirstPartSpake2::Server(hello));
+        server.target_packet = 0;
+        let frame = Bytes::from_static(&[23, 3, 3, 0, 1, 0]);
+        let reply = server.on_local_packet(frame).await.unwrap();
+        assert!(is_application_data(&reply));
+        lengths.push(reply.len());
+        let tag = server.peer_confirm_tag().unwrap();
+        assert_eq!(server.verify_peer_confirm(&tag), login == "client");
+        assert!(!server.verify_peer_confirm(&[0; 32]));
+    }
+    assert_eq!(lengths[0], lengths[1]);
 }

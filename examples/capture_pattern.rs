@@ -3,7 +3,7 @@ use bsobfs::wreq::IntoEmulation;
 use bsobfs::wreq_util::Emulation;
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::io::Result<()> {
     let cover_host = std::env::var("COVER_HOST").unwrap_or_else(|_| "www.pinterest.com".into());
 
     let store = PatternStore::new("cli_pattern.bin", "serv_pattern.bin");
@@ -13,7 +13,7 @@ async fn main() {
             format!("{cover_host}:443"),
             format!("https://{cover_host}/"),
         )
-        .await;
+        .await?;
 
     for (name, pattern) in [("client -> server", &patterns.client), ("server -> client", &patterns.server)] {
         println!(
@@ -28,4 +28,5 @@ async fn main() {
             println!("  {size:>6} bytes x {count}");
         }
     }
+    Ok(())
 }

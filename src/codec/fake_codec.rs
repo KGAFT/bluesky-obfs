@@ -1,3 +1,4 @@
+use crate::Limits;
 use crate::codec::spake2_injector::{Spake2Injector, Spake2State, is_application_data};
 use crate::codec::tls_codec::{TLS_HEADER_LEN, TLS_MAX_RECORD_LEN, TlsCodec};
 use crate::dbg_log;
@@ -5,7 +6,7 @@ use crate::http_proxy::proxy_endpoint::ProxyEndpoint;
 use crate::http_proxy::proxy_interface::ProxyInterface;
 use crate::obfs_data::replay_guard::ReplayGuard;
 use crate::obfs_data::strategy::ConnectionPattern;
-use crate::util::io_util::{SenderSideChannel, receive_message, send_message};
+use crate::util::io_util::{SenderSideChannel, drain_response, receive_message, send_message};
 use the_fourth_utils::rand;
 use the_fourth_utils::util::session_keys::SessionKeys;
 
@@ -74,6 +75,7 @@ pub trait ClientCredentialProvider: Send + Sync + 'static {
 pub const RECORD_OVERHEAD: usize = TLS_HEADER_LEN + 2 + SessionKeys::seal_overhead();
 
 pub struct FakeCodec {
+    limits: Limits,
     cfg: FakeCodecCfg,
     session_keys: Option<SessionKeys>,
     base_tls_header: Option<Vec<u8>>,
@@ -85,6 +87,7 @@ impl Clone for FakeCodec {
     fn clone(&self) -> Self {
         Self {
             cfg: self.cfg.clone(),
+            limits: self.limits.clone(),
             session_keys: None,
             base_tls_header: None,
             tls_codec: TlsCodec::new(),
@@ -146,14 +149,9 @@ impl Encoder<Bytes> for FakeCodec {
             return Err(io::Error::new(io::ErrorKind::Other, "encryption failed"));
         };
 
-        // Size against the **wire** length, not the payload length.
-        //
-        // Picking the target from `item.len()` alone made every emitted record
-        // exactly RECORD_OVERHEAD bytes larger than the size the pattern chose,
-        // so the observed size distribution was the cover site's distribution
-        // shifted by a fixed constant — a trivial distinguisher for anyone
-        // comparing against genuine traffic to the same site.
-        let min_wire_len = item.len() + RECORD_OVERHEAD;
+
+        let min_wire_len = item.len().checked_add(RECORD_OVERHEAD)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "record size overflow"))?;
         let target_wire_len = self
             .cfg
             .pattern
@@ -161,7 +159,10 @@ impl Encoder<Bytes> for FakeCodec {
                 min_wire_len,
                 self.cfg.max_adjusted_padding_derivation_percent,
                 self.cfg.message_padding_size.clone(),
-            );
+            ).map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        if target_wire_len > TLS_MAX_RECORD_LEN {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "record too large"));
+        }
         // Both branches of the fallback return a value >= the size passed in, so
         // this cannot underflow.
         let padding_len = target_wire_len - min_wire_len;
@@ -172,22 +173,7 @@ impl Encoder<Bytes> for FakeCodec {
         let sealed_len = SessionKeys::sealed_len(body_len);
         debug_assert_eq!(TLS_HEADER_LEN + sealed_len, target_wire_len);
 
-        if TLS_HEADER_LEN + sealed_len > TLS_MAX_RECORD_LEN {
-            dbg_log!(
-                "[FakeCodec DEBUG] encode: sealed record {} exceeds max {}",
-                TLS_HEADER_LEN + sealed_len,
-                TLS_MAX_RECORD_LEN
-            );
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "record too large",
-            ));
-        }
-
         let header = self.base_tls_header.as_ref().unwrap();
-        // let len_bytes = (sealed_len as u16).to_be_bytes(); // REMOVE THIS
-        // header[3] = len_bytes[0]; // REMOVE THIS
-        // header[4] = len_bytes[1]; // REMOVE THIS
 
         dst.reserve(TLS_HEADER_LEN + sealed_len);
         dst.extend_from_slice(header);
@@ -212,18 +198,14 @@ impl Encoder<Bytes> for FakeCodec {
         if keys.seal_in_place(&mut body).is_none() {
             dbg_log!("[FakeCodec DEBUG] encode: encryption failed (seal_in_place returned None)");
             dst.unsplit(body);
-            // Restore `dst` to exactly what it held on entry. The previous
-            // arithmetic subtracted `sealed_len + TLS_HEADER_LEN` from a buffer
-            // that only grew by `body_len + TLS_HEADER_LEN` — the body is still
-            // unsealed on this path — so it ate `seal_overhead()` bytes of
-            // whatever records were already encoded ahead of this one.
+
             dst.truncate(original_len);
             return Err(io::Error::new(io::ErrorKind::Other, "encryption failed"));
         }
         debug_assert_eq!(body.len(), sealed_len);
         dst.unsplit(body);
 
-        DelayGenerator::pick_and_perform_delay(self.cfg.allowed_delays.as_slice());
+        DelayGenerator::pick_and_perform_delay_with_limits(&self.cfg.allowed_delays, &self.limits);
 
         Ok(())
     }
@@ -247,7 +229,12 @@ impl FakeCodec {
     }
 
     pub fn new(cfg: FakeCodecCfg) -> Self {
+        Self::with_limits(cfg, Limits::default())
+    }
+
+    pub fn with_limits(cfg: FakeCodecCfg, limits: Limits) -> Self {
         Self {
+            limits,
             cfg,
             session_keys: None,
             base_tls_header: None,
@@ -257,12 +244,16 @@ impl FakeCodec {
     }
     ///If setup_stream failed multiple times, you are probably want to temporarily blacklist this client
     pub async fn setup_stream<T: AsyncReadWrite + Send + Sync>(&mut self, stream: &mut T) -> bool {
+        // Invalidate the previous session before any point of cancellation.
+        self.session_keys = None;
+        self.base_tls_header = None;
+        self.leftover.clear();
         dbg_log!("[FakeCodec DEBUG] setup_stream: Starting setup");
         let deadline = self.cfg.handshake_timeout;
         let (shared, is_server) = match self.cfg.credentials {
             CredentialsSide::Server(_) => {
                 dbg_log!("[FakeCodec DEBUG] setup_stream: Acting as Server");
-                DelayGenerator::pick_and_perform_delay_async(self.cfg.allowed_delays.as_slice())
+                DelayGenerator::pick_and_perform_delay_async_with_limits(&self.cfg.allowed_delays, &self.limits)
                     .await;
                 let res = tokio::time::timeout(deadline, self.handshake_from_server(stream)).await;
                 match res {
@@ -285,7 +276,7 @@ impl FakeCodec {
                 }
             }
         };
-        if let Some((shared, base_tls_header, transcript)) = shared {
+        if let Some((shared, base_tls_header, transcript, leftover)) = shared {
             let session_keys = SessionKeys::derive_session_keys(
                 shared.as_slice(),
                 transcript.as_slice(),
@@ -293,6 +284,7 @@ impl FakeCodec {
             );
             if let Some(keys) = session_keys {
                 dbg_log!("[FakeCodec DEBUG] setup_stream: Session keys derived successfully");
+                self.leftover = leftover;
                 self.session_keys = Some(keys);
                 self.base_tls_header = Some(base_tls_header);
                 return true;
@@ -308,11 +300,11 @@ impl FakeCodec {
     async fn handshake_from_client<T: AsyncReadWrite + Send + Sync>(
         &mut self,
         stream: &mut T,
-    ) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    ) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>, BytesMut)> {
         dbg_log!("[FakeCodec DEBUG] handshake_from_client: Starting handshake");
         let mut injector = Spake2Injector::new(self.cfg.clone());
 
-        let mut local_proxy = match ProxyInterface::new(self.cfg.setup_proxy_port).await {
+        let mut local_proxy = match ProxyInterface::with_limits(self.cfg.setup_proxy_port, self.limits.clone()).await {
             Ok(p) => p,
             Err(_e) => {
                 dbg_log!(
@@ -333,17 +325,9 @@ impl FakeCodec {
                 .timeout(Duration::from_secs(30))
                 .read_timeout(Duration::from_secs(30))
                 .send()
-                .await;
-            if let Ok(res) = res {
-                let data = res.bytes().await;
-                if let Ok(_data) = data {
-                    return Ok(());
-                } else {
-                    return Ok(());
-                }
-            } else {
-                return Err(res.unwrap_err());
-            }
+                .await
+                .map_err(io::Error::other)?;
+            drain_response(res, &self.limits).await
         };
         tokio::pin!(req_fut);
 
@@ -376,7 +360,7 @@ impl FakeCodec {
                     }
                     match injector.on_local_packet(packet).await {
                         Some(out) => {
-                            DelayGenerator::pick_and_perform_delay_async(self.cfg.allowed_delays.as_slice()).await;
+                            DelayGenerator::pick_and_perform_delay_async_with_limits(&self.cfg.allowed_delays, &self.limits).await;
                             if send_message(&mut temp_transport, out).await.is_err() {
                                 dbg_log!("[FakeCodec DEBUG] handshake_from_client: Failed to send packet to temp_transport");
                                 break;
@@ -418,7 +402,7 @@ impl FakeCodec {
         }?;
 
         if let Some(packet) = injector.packet_after_handshake().await {
-            DelayGenerator::pick_and_perform_delay_async(self.cfg.allowed_delays.as_slice()).await;
+            DelayGenerator::pick_and_perform_delay_async_with_limits(&self.cfg.allowed_delays, &self.limits).await;
             send_message(&mut temp_transport, packet).await.ok()?;
         } else {
             return None;
@@ -440,25 +424,25 @@ impl FakeCodec {
         }
 
         if let Some(packet) = injector.packet_after_handshake().await {
-            DelayGenerator::pick_and_perform_delay_async(self.cfg.allowed_delays.as_slice()).await;
+            DelayGenerator::pick_and_perform_delay_async_with_limits(&self.cfg.allowed_delays, &self.limits).await;
             send_message(&mut temp_transport, packet).await.ok()?;
         } else {
             return None;
         }
 
-        self.leftover = std::mem::take(temp_transport.read_buffer_mut());
+        let leftover = std::mem::take(temp_transport.read_buffer_mut());
         dbg_log!(
             "[FakeCodec DEBUG] handshake_from_client: Exiting loop, base_tls_header is_some: {}, leftover: {} bytes",
             base_tls_header.is_some(),
-            self.leftover.len()
+            leftover.len()
         );
-        Some((shared, base_tls_header?, injector.transcript_bytes()))
+        Some((shared, base_tls_header?, injector.transcript_bytes(), leftover))
     }
 
     async fn handshake_from_server<T: AsyncReadWrite + Send + Sync>(
         &mut self,
         stream: &mut T,
-    ) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    ) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>, BytesMut)> {
         dbg_log!("[FakeCodec DEBUG] handshake_from_server: Starting handshake");
         let mut injector = Spake2Injector::new(self.cfg.clone());
         let mut proxy_endpoint: Option<(ProxyEndpoint, SenderSideChannel)> = None;
@@ -498,15 +482,13 @@ impl FakeCodec {
                     }
                 }
                 packet_to_send = self.get_from_remote(&mut proxy_endpoint) => {
-                    let Some(packet) = packet_to_send else {
-                        continue;
-                    };
+                    let packet = packet_to_send?;
                     if base_tls_header.is_none() && is_application_data(&packet) {
                         base_tls_header = Some(packet[..TLS_HEADER_LEN].to_vec());
                     }
                     match injector.on_local_packet(packet).await {
                         Some(out) => {
-                            DelayGenerator::pick_and_perform_delay_async(self.cfg.allowed_delays.as_slice()).await;
+                            DelayGenerator::pick_and_perform_delay_async_with_limits(&self.cfg.allowed_delays, &self.limits).await;
                             if send_message(&mut temp_transport, out).await.is_err() {
                                 dbg_log!("[FakeCodec DEBUG] handshake_from_server: Failed to send packet to temp_transport");
                                 break;
@@ -521,10 +503,9 @@ impl FakeCodec {
             }
         }
 
-        // A limiter drop must not be promoted into the tunnel just because the
-        // SPAKE2 exchange happened to complete before the limit was hit.
-        if injector.is_rate_limited() {
-            dbg_log!("[FakeCodec DEBUG] handshake_from_server: refusing rate-limited connection");
+        // A closed transport, limiter rejection or unconfirmed exchange
+        // must never advance to the final handshake.
+        if injector.is_rate_limited() || !injector.client_confirmed {
             return None;
         }
 
@@ -534,7 +515,7 @@ impl FakeCodec {
         }?;
 
         if let Some(packet) = injector.packet_after_handshake().await {
-            DelayGenerator::pick_and_perform_delay_async(self.cfg.allowed_delays.as_slice()).await;
+            DelayGenerator::pick_and_perform_delay_async_with_limits(&self.cfg.allowed_delays, &self.limits).await;
             send_message(&mut temp_transport, packet).await.ok()?;
         } else {
             return None;
@@ -554,19 +535,14 @@ impl FakeCodec {
             attempts += 1;
         }
 
-        // Hand the framer's residual read buffer to the codec. `Framed` reads in
-        // chunks, so if the peer coalesced its final Begin record with the first
-        // tunnel record into one segment, that tunnel record is sitting here and
-        // is lost the moment `temp_transport` is dropped — the stream then
-        // desyncs and the connection drops. This is the "garbage in the client
-        // pipe" failure; commenting the line out hid it rather than fixing it.
-        self.leftover = std::mem::take(temp_transport.read_buffer_mut());
+
+        let leftover = std::mem::take(temp_transport.read_buffer_mut());
         dbg_log!(
             "[FakeCodec DEBUG] handshake_from_server: Exiting loop. shared is_some: true, base_tls_header is_some: {}, leftover: {} bytes",
             base_tls_header.is_some(),
-            self.leftover.len()
+            leftover.len()
         );
-        Some((shared, base_tls_header?, injector.transcript_bytes()))
+        Some((shared, base_tls_header?, injector.transcript_bytes(), leftover))
     }
 
     fn init_wreq_instance(&self) -> Client {
@@ -591,7 +567,7 @@ impl FakeCodec {
     ) -> Option<()> {
         if remote.is_none() {
             remote.replace(
-                match ProxyEndpoint::new(self.cfg.target_sni_connection_dest.clone()).await {
+                match ProxyEndpoint::with_limits(self.cfg.target_sni_connection_dest.clone(), self.limits.clone()).await {
                     Ok(ep) => ep,
                     Err(_e) => {
                         dbg_log!(
@@ -620,4 +596,42 @@ impl FakeCodec {
             None => std::future::pending().await,
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_config() -> FakeCodecCfg {
+    use wreq::IntoEmulation;
+    FakeCodecCfg {
+        pattern: Default::default(),
+        public_password: vec![42; 32],
+        credentials: CredentialsSide::Server(Arc::new(crate::tests::TestServerCredProvider {})),
+        target_sni: "https://localhost/".into(),
+        target_sni_connection_dest: "127.0.0.1:0".into(),
+        setup_proxy_port: 0,
+        target_browser: wreq_util::Emulation::Firefox151.into_emulation(),
+        message_padding_size: 0..1,
+        server_id: b"test".to_vec(),
+        rate_limiter: None,
+        max_adjusted_padding_derivation_percent: 0.0,
+        allowed_delays: vec![],
+        long_delay_secs: 1..2,
+        replay_guard: None,
+        handshake_timeout: Duration::from_secs(2),
+        max_paths_per_client: 1,
+        path_scaling_strategy: PathScalingStrategy::DoNotScale,
+    }
+}
+
+#[tokio::test]
+async fn cancelled_setup_invalidates_every_part_of_the_old_session() {
+    let mut codec = FakeCodec::new(test_config());
+    codec.session_keys = Some(SessionKeys::derive_session_keys(&[1; 32], b"old", true).unwrap());
+    codec.base_tls_header = Some(vec![23, 3, 3, 0, 0]);
+    codec.leftover.extend_from_slice(b"old input");
+    let (mut io, _idle) = tokio::io::duplex(128);
+    assert!(tokio::time::timeout(Duration::from_millis(10), codec.setup_stream(&mut io)).await.is_err());
+    assert!(codec.session_keys.is_none());
+    assert!(codec.base_tls_header.is_none());
+    assert!(codec.leftover.is_empty());
+    assert!(codec.encode(Bytes::new(), &mut BytesMut::new()).is_err());
 }

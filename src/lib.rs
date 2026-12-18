@@ -1,3 +1,6 @@
+mod limits;
+pub use limits::{Limits, MemoryLimits};
+
 pub mod http_proxy;
 pub mod util;
 pub mod tests;

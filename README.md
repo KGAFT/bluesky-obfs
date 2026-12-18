@@ -36,9 +36,11 @@ cargo build --features debug-logging
 
 ## Traffic patterns
 
-`PatternStore::load_or_capture` reads `cli_pattern.bin` and `serv_pattern.bin` from the working directory. If they are missing, it captures new ones: it makes a real request to the cover site through a local proxy on port `9999` and records the size and order of the TLS records in each direction.
+`PatternStore::load_or_capture` returns `io::Result<PatternPair>`. It checks both cache files against the destination, URL and browser profile. A missing, old, mismatched or oversized file triggers a fresh capture through a local proxy on port `9999`. Capture has a 30-second deadline and a default response limit of 8 MiB. The client handshake uses the same response limit.
 
-The pattern files are specific to one cover site and are git-ignored. Delete them to capture again, and use the same pair on the client and the server.
+Keep `cli_pattern.bin` and `serv_pattern.bin` together. Each file has a default 4 MiB limit and contains a format version, configuration hash and generation ID. Both temporary files are written before either destination is replaced. An interrupted or concurrent update can leave mismatched generations, which readers reject. Changes to the browser library's profile representation can also cause a cache miss.
+
+Use `save(&pair).await?` and `load().await` for manual storage. Manual saves have no capture configuration, so automatic capture will refresh them. Calls to `ConnectionPattern::insert_packet`, the random padding fallback and padded container constructors now return `Result`. Propagate sizing errors with `?`. Use `0..1` for zero padding.
 
 ## Using the library
 
@@ -151,7 +153,9 @@ async fn serve(tcp: TcpListener, mut cfg: FakeCodecCfg) -> io::Result<()> {
 }
 ```
 
-The server enforces `max_paths_per_client` per session key, counting the first path. Set the same limit on the client to stop automatic opening attempts at that count. Zero means unlimited. The integration test exercises delayed opening, refusal at the server limit, and bidirectional traffic after the first path disconnects. [Multipath integration test](src/stream/multipath_tests.rs)
+Both peers enforce `max_paths_per_client`, counting the first path. Zero allows unlimited paths. Explicit `open_path()` calls check capacity before dialing. See the [multipath integration test](src/stream/multipath_tests.rs).
+
+`MultiPathListener::new` accepts up to 1,024 registered clients. Use `MultiPathListener::with_max_clients(tcp, cfg, limit)` to change this value. Zero blocks new clients. Call `remove_client(key)` when a session ends to release its slot. Existing keys may add paths while the client registry is full. By default, up to 32 handshakes run concurrently, each with a single deadline through registration. Calls to `accept()` return completed results in completion order.
 
 ### Configuration
 
@@ -169,7 +173,7 @@ The server enforces `max_paths_per_client` per session key, counting the first p
 | `rate_limiter` | Optional server-side shaping limits |
 | `replay_guard` | Server-side `Arc<ReplayGuard>`, shared by all connections |
 | `handshake_timeout` | Upper bound on `setup_stream` |
-| `max_paths_per_client` | Maximum active paths per multipath session on the server and the client's limit for automatic scaling. Zero means unlimited. |
+| `max_paths_per_client` | Maximum active paths per multipath session on the server and the client's limit for manual and automatic opening. Zero means unlimited. |
 | `path_scaling_strategy` | Client policy for opening additional multipath connections on uplink writes. |
 
 Credentials come from two traits you implement:
@@ -188,6 +192,58 @@ pub trait ServerCredentialProvider: Send + Sync + 'static {
     async fn get_client_password(&self, client_identity: &str, time_in_auth_ms: u64) -> Option<Vec<u8>>;
 }
 ```
+
+A credential miss produces a SPAKE2 reply using a process-private substitute credential. The server requires a known identity and valid confirmation to authenticate. Credential providers should avoid timing differences between hits and misses. A failed SPAKE2 exchange puts the injector in `Spake2State::Failed`. Start another exchange with a fresh injector.
+
+`ReplayGuard::new` retains up to 65,536 nonces. Use `ReplayGuard::with_capacity(window_ms, capacity)` to change that limit. The guard refuses new entries at capacity until an entry expires. It keeps a nondecreasing clock, so a large backward clock correction can temporarily prevent authentication. An enabled rate limiter requires a nonempty pattern and finite nonnegative rates.
+
+### Memory limits
+
+Existing constructors keep their defaults. Use [`MemoryLimits`](src/limits.rs) to override individual settings. Call `build()?` once and clone the resulting immutable `Limits` for the components that should use the same settings. Invalid capacities return `io::ErrorKind::InvalidInput`.
+
+```rust
+use bsobfs::MemoryLimits;
+use bsobfs::codec::fake_codec::{FakeCodec, FakeCodecCfg};
+use bsobfs::obfs_data::{pattern_store::PatternStore, replay_guard::ReplayGuard};
+use std::sync::Arc;
+
+fn configure_server(mut cfg: FakeCodecCfg) -> std::io::Result<(FakeCodec, PatternStore)> {
+    let limits = MemoryLimits {
+        setup_body_bytes: 512 * 1024,
+        response_bytes: 4 * 1024 * 1024,
+        cache_file_bytes: 2 * 1024 * 1024,
+        queue_bytes: 1024 * 1024,
+        queue_messages: 32,
+        max_clients: 256,
+        pending_handshakes: 16,
+        replay_nonces: 16_384,
+        ..Default::default()
+    }.build()?;
+
+    let store = PatternStore::default().with_limits(limits.clone());
+    cfg.replay_guard = Some(Arc::new(ReplayGuard::with_limits(60_000, limits.clone())));
+    Ok((FakeCodec::with_limits(cfg, limits), store))
+}
+```
+
+| Fields | Defaults | Scope |
+|---|---|---|
+| `header_bytes`, `setup_body_bytes` | 16 KiB, 1 MiB | One setup request, including encoded chunk framing in the body |
+| `chunk_line_bytes`, `trailer_bytes` | 8 KiB, 16 KiB | One chunk size line and the complete trailer section |
+| `response_bytes` | 8 MiB | Total response body streamed during a handshake or capture |
+| `cache_file_bytes`, `pattern_runs` | 4 MiB, 262,144 | One file including metadata and one direction's runs of equal packet sizes |
+| `tls_hello_bytes` | 256 KiB | First reassembled Hello, including the handshake header |
+| `queue_bytes`, `queue_messages` | 2 MiB, 64 | Each direction of each channel |
+| `max_clients`, `pending_handshakes` | 1,024, 32 | Registered keys and concurrent handshakes per multipath listener |
+| `replay_nonces` | 65,536 | Entries per replay guard |
+| `sort_array_bytes`, `sort_rounds`, `sort_work_bytes` | 64 KiB, 1,024, 1 MiB | One delay's array size, iteration count and total bytes sorted |
+| `concurrent_sorts` | 4 | Async sort jobs shared by all clones of the same `Limits` |
+
+For multipath, use `MultiPathListener::with_limits(tcp, cfg, limits.clone())` or `MultipathClient::connect_with_limits(target, cfg, limits.clone()).await?`. Every new path inherits the settings. Construct a shared replay guard explicitly as above. Passing limits to a codec leaves an existing guard and its nonce history intact.
+
+Standalone components support `ProxyInterface::with_limits`, `ProxyEndpoint::with_limits`, `ProxyEndpoint::new_d_with_limits`, `TlsRecordReassembler::with_limits`, `capture_tls_pattern_with_limits`, and `handler_channel_with_limits(&limits)`. The delay generator also provides `_with_limits` variants.
+
+These budgets apply independently. Total process memory depends on how many connections and queues are active. A packet larger than `queue_bytes` fails immediately. Allow space for a complete TLS record and, for plain HTTP setup, the entire initial request. The setup deadline remains 10 seconds. TLS record size rules remain fixed.
 
 ## Examples
 

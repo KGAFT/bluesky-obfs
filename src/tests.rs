@@ -5,7 +5,7 @@ use crate::http_proxy::proxy_interface::ProxyInterface;
 use crate::util::io_util::{PacketAnalyzeFuture, SenderSideChannel, receive_message, send_message};
 use crate::util::tls_inspector::TlsRecordReassembler;
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use crate::codec::fake_codec::{ClientCredentialProvider, CredentialsSide, FakeCodec, FakeCodecCfg, ServerCredentialProvider};
@@ -26,10 +26,6 @@ use crate::util::io_util::hardwire_proxy_to_endpoint;
 // Only the network tests below use these.
 #[cfg(test)]
 use crate::util::tls_inspector::TlsDirection;
-#[cfg(test)]
-use tokio::fs::File;
-#[cfg(test)]
-use tokio::io::AsyncWriteExt;
 #[cfg(test)]
 use tokio::sync::broadcast;
 #[cfg(test)]
@@ -60,15 +56,15 @@ async fn test_proxy() {
         .await
         .expect("response");
 
-    let mut file = File::create("index.html").await.expect("create file");
-    file.write_all(resp.text().await.expect("text").as_bytes()).await
-        .expect("TODO: panic message");
-    file.flush().await.expect("flush");
-    stop_sig.0.send(()).unwrap();
+    assert!(resp.status().is_success());
+    crate::util::io_util::drain_response(resp, &crate::Limits::default()).await.expect("read response");
+    let _ = stop_sig.0.send(());
 }
 #[tokio::test]
 async fn test_tls_inspector() {
-    let proxy = ProxyInterface::new(9999).await.expect("bind local proxy");
+    const INSPECTOR_PORT: u16 = 9946;
+    let proxy = ProxyInterface::new(INSPECTOR_PORT).await.expect("bind local proxy");
+    let url = format!("http://127.0.0.1:{INSPECTOR_PORT}/");
     let endpoint = ProxyEndpoint::new("www.example.com:443".to_string())
         .await
         .expect("Failed to create proxy endpoint");
@@ -90,7 +86,7 @@ async fn test_tls_inspector() {
 
     let client = Client::builder()
         .emulation(Emulation::Chrome149)
-        .proxy(Proxy::https("http://127.0.0.1:9999/").unwrap())
+        .proxy(Proxy::https(url).unwrap())
         .build()
         .expect("client");
 
@@ -101,19 +97,18 @@ async fn test_tls_inspector() {
         .await
         .expect("response");
 
-    let mut file = File::create("index.html").await.expect("create file");
-    file.write_all(resp.text().await.expect("text").as_bytes()).await
-        .expect("TODO: panic message");
-    file.flush().await.expect("flush");
-    stop_sig.0.send(()).unwrap();
+    assert!(resp.status().is_success());
+    crate::util::io_util::drain_response(resp, &crate::Limits::default()).await.expect("read response");
+    let _ = stop_sig.0.send(());
 }
 
 
 #[tokio::test]
 async fn test_tls_pattern() {
-    let pattern_store = PatternStore::new("cli_pattern.bin", "serv_pattern.bin");
+    let dir = tempfile::tempdir().unwrap();
+    let pattern_store = PatternStore::new(dir.path().join("cli.bin"), dir.path().join("serv.bin"));
     let emulation = Emulation::Firefox151.into_emulation();
-    let pattern = pattern_store.load_or_capture(emulation, "www.example.com:443".to_string(), "https://www.example.com/".to_string()).await;
+    let pattern = pattern_store.load_or_capture(emulation, "www.example.com:443".to_string(), "https://www.example.com/".to_string()).await.expect("load or capture pattern");
 
     println!("Packets from client");
 
@@ -129,19 +124,19 @@ async fn test_tls_pattern() {
 
 
 
+// These helpers are paired within one test process.
+static PASSWORD: LazyLock<[u8; 32]> = LazyLock::new(the_fourth_utils::rand::random);
+
 pub struct TestServerCredProvider {}
 
 #[async_trait]
 impl ServerCredentialProvider for TestServerCredProvider {
     async fn get_client_password(
         &self,
-        _client_identity: &str,
+        client_identity: &str,
         _time_in_auth_ms: u64,
     ) -> Option<Vec<u8>> {
-        // NOTE: a real provider must reject a stale/replayed `_time_in_auth_ms`
-        // (e.g. <= the last accepted value for this identity). The test provider
-        // runs a single handshake, so it accepts unconditionally.
-        Some("HelloPasswordForHandshake".as_bytes().to_vec())
+        (client_identity == "client").then(|| PASSWORD.to_vec())
     }
 }
 
@@ -151,7 +146,7 @@ pub struct TestClientCredProvider{
 #[async_trait]
 impl ClientCredentialProvider for TestClientCredProvider{
     async fn get_client_credentials(&self) -> Option<(Vec<u8>, Vec<u8>)> {
-        Some(("client".as_bytes().to_vec(), ("HelloPasswordForHandshake".as_bytes().to_vec())))
+        Some((b"client".to_vec(), PASSWORD.to_vec()))
     }
 }
 
@@ -160,7 +155,7 @@ impl ClientCredentialProvider for TestClientCredProvider{
 pub async fn test_fake_tls_codec_server(pbk_key: Vec<u8>){
     let pattern_store = PatternStore::new("cli_pattern.bin", "serv_pattern.bin");
     let emulation = Emulation::Firefox151.into_emulation();
-    let pattern = pattern_store.load_or_capture(emulation.clone(), "www.example.com:443".to_string(), "https://www.example.com/".to_string()).await;
+    let pattern = pattern_store.load_or_capture(emulation.clone(), "www.example.com:443".to_string(), "https://www.example.com/".to_string()).await.expect("load or capture pattern");
 
 
     let mut rate_limiter_cfg = FakeCodecRateLimiterCfg::default();
@@ -186,7 +181,7 @@ pub async fn test_fake_tls_codec_server(pbk_key: Vec<u8>){
         path_scaling_strategy: PathScalingStrategy::OnDiffBetweenTxAndRx(0.5, 100..500),
     };
 
-    let listener = TcpListener::bind("0.0.0.0:443").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:443").await.unwrap();
 
         let mut cli = listener.accept().await.unwrap();
     cli.0.set_nodelay(true).unwrap();
@@ -196,20 +191,18 @@ pub async fn test_fake_tls_codec_server(pbk_key: Vec<u8>){
             let mut end_point: Option<(ProxyEndpoint, SenderSideChannel)> = None;
             loop {
                 tokio::select! {
-                    data = receive_msg_from_endpoint(&mut end_point) => {
-                        if let Some(data) = data{
-                            let _ = send_message(&mut client, data).await;
-                        }
+                    data = receive_msg_from_endpoint(&mut end_point), if end_point.is_some() => {
+                        let Some(data) = data else { break };
+                        if send_message(&mut client, data).await.is_err() { break; }
                     }
                     data = receive_message(&mut client) => {
-                        if let Ok(data) = data{
-                            if let Some(data) = data{
-                                if end_point.is_none(){
-                                    end_point = Some(ProxyEndpoint::new("distfiles.gentoo.org:443".to_string()).await.unwrap())
-                                }
-                                end_point.as_mut().unwrap().1.to_endpoint_snd.send(data.freeze()).await.unwrap();
-                            }
+                        let Ok(Some(data)) = data else { break };
+                        if end_point.is_none() {
+                            let Ok(endpoint) = ProxyEndpoint::new("distfiles.gentoo.org:443".to_string()).await else { break };
+                            end_point = Some(endpoint);
                         }
+                        let Some((_, channel)) = &end_point else { break };
+                        if channel.to_endpoint_snd.send(data.freeze()).await.is_err() { break; }
                     }
                 }
             }
@@ -232,7 +225,7 @@ async fn receive_msg_from_endpoint(end_point: &mut Option<(ProxyEndpoint, Sender
 pub async fn test_fake_tls_codec_client(pbk_key: Vec<u8>){
     let pattern_store = PatternStore::new("cli_pattern.bin", "serv_pattern.bin");
     let emulation = Emulation::Firefox151.into_emulation();
-    let pattern = pattern_store.load_or_capture(emulation, "www.example.com:443".to_string(), "https://www.example.com/".to_string()).await;
+    let pattern = pattern_store.load_or_capture(emulation, "www.example.com:443".to_string(), "https://www.example.com/".to_string()).await.expect("load or capture pattern");
 
 
 
@@ -257,7 +250,7 @@ pub async fn test_fake_tls_codec_client(pbk_key: Vec<u8>){
     };
 
     let mut cli_codec = FakeCodec::new(cfg_client);
-    let mut client = TcpStream::connect("0.0.0.0:443").await.unwrap();
+    let mut client = TcpStream::connect("127.0.0.1:443").await.unwrap();
     client.set_nodelay(true).unwrap();
     if cli_codec.setup_stream(&mut client).await{
         let mut client = Framed::new(client, cli_codec);
@@ -265,16 +258,12 @@ pub async fn test_fake_tls_codec_client(pbk_key: Vec<u8>){
         loop {
             tokio::select! {
                 data = proxy_interface.1.from_endpoint_rcv.recv() => {
-                    if let Some(data) = data{
-                        let _ = send_message(&mut client, data).await;
-                    }
+                    let Some(data) = data else { break };
+                    if send_message(&mut client, data).await.is_err() { break; }
                 }
                 data = receive_message(&mut client) => {
-                    if let Ok(data) = data{
-                        if let Some(data) = data{
-                            proxy_interface.1.to_endpoint_snd.send(data.freeze()).await.unwrap();
-                        }
-                    }
+                    let Ok(Some(data)) = data else { break };
+                    if proxy_interface.1.to_endpoint_snd.send(data.freeze()).await.is_err() { break; }
                 }
             }
         }
@@ -301,7 +290,7 @@ pub fn test_server_record_inspect(
     packet: &[u8],
 ) -> PacketAnalyzeFuture<'_> {
     Box::pin(async move {
-        eprintln!("contents: {}",  String::from_utf8_lossy(packet));
+        eprintln!("server packet length {}", packet.len());
 
         let records = app_data.unwrap().lock().await.inspect_bytes(packet);
         records.iter().for_each(|record| {
@@ -323,7 +312,6 @@ mod unit {
     use crate::util::crypt_util::{AES_GCM_OVERHEAD, aes256_gcm_decrypt, aes256_gcm_encrypt};
     use crate::util::rand_util::generate_random_u8_vec;
     use crate::util::tls_inspector::{TlsDirection, TlsInspectorState, TlsRecordReassembler};
-    use std::path::PathBuf;
     use std::time::{Duration, Instant};
     use the_fourth_utils::util::session_keys::{
         CONFIRM_LABEL_CLIENT, CONFIRM_LABEL_SERVER, SessionKeys, constant_time_eq,
@@ -338,16 +326,21 @@ mod unit {
     /// 100 x3, 200 x1, 300 x2, finalized.
     fn sample_pattern() -> ConnectionPattern {
         let mut pattern = ConnectionPattern::new();
-        pattern.insert_packet(packet(100, 1));
-        pattern.insert_packet(packet(100, 2));
-        pattern.insert_packet(packet(200, 1));
-        pattern.insert_packet(packet(300, 2));
+        pattern.insert_packet(packet(100, 1)).unwrap();
+        pattern.insert_packet(packet(100, 2)).unwrap();
+        pattern.insert_packet(packet(200, 1)).unwrap();
+        pattern.insert_packet(packet(300, 2)).unwrap();
         pattern.finalize();
         pattern
     }
 
-    fn temp_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("bsobfs-{}-{}", std::process::id(), name))
+    #[tokio::test]
+    async fn test_password_is_scoped_to_expected_login() {
+        use super::*;
+        let server = TestServerCredProvider {};
+        let (_, password) = TestClientCredProvider {}.get_client_credentials().await.unwrap();
+        assert_eq!(server.get_client_password("client", 0).await, Some(password));
+        assert_eq!(server.get_client_password("other", 0).await, None);
     }
 
     // ---- ReplayGuard ----
@@ -468,9 +461,9 @@ mod unit {
         }
         assert_eq!(pattern.select_packet_size_randomized(0, 1.0), None);
 
-        assert_eq!(pattern.select_packet_size_with_random_padding_fallback(90, 0.5, 10..20), 100);
+        assert_eq!(pattern.select_packet_size_with_random_padding_fallback(90, 0.5, 10..20).unwrap(), 100);
         for _ in 0..50 {
-            let padded = pattern.select_packet_size_with_random_padding_fallback(1000, 0.5, 10..20);
+            let padded = pattern.select_packet_size_with_random_padding_fallback(1000, 0.5, 10..20).unwrap();
             assert!((1010..1020).contains(&padded));
         }
     }
@@ -490,12 +483,13 @@ mod unit {
 
     #[tokio::test]
     async fn pattern_store_round_trip() {
-        let client_path = temp_path("round-trip-cli.bin");
-        let server_path = temp_path("round-trip-serv.bin");
+        let dir = tempfile::tempdir().unwrap();
+        let client_path = dir.path().join("round-trip-cli.bin");
+        let server_path = dir.path().join("round-trip-serv.bin");
         let store = PatternStore::new(&client_path, &server_path);
 
         let mut server = ConnectionPattern::new();
-        server.insert_packet(packet(1400, 5));
+        server.insert_packet(packet(1400, 5)).unwrap();
         server.finalize();
         let pair = PatternPair { client: sample_pattern(), server };
 
@@ -509,24 +503,19 @@ mod unit {
         // `sorted_packet_sizes` survives the round trip, so selection still works.
         assert_eq!(loaded.client.select_packet_size(150, 0.5), Some(200));
         assert_eq!(loaded.server.select_packet_size(1300, 0.5), Some(1400));
-
-        let _ = std::fs::remove_file(client_path);
-        let _ = std::fs::remove_file(server_path);
     }
 
     #[tokio::test]
     async fn pattern_store_load_missing_or_corrupt() {
-        let client_path = temp_path("corrupt-cli.bin");
-        let server_path = temp_path("corrupt-serv.bin");
+        let dir = tempfile::tempdir().unwrap();
+        let client_path = dir.path().join("corrupt-cli.bin");
+        let server_path = dir.path().join("corrupt-serv.bin");
         let store = PatternStore::new(&client_path, &server_path);
         assert!(store.load().await.is_none(), "missing files");
 
         std::fs::write(&client_path, b"not an rkyv archive").unwrap();
         std::fs::write(&server_path, b"not an rkyv archive").unwrap();
         assert!(store.load().await.is_none(), "corrupt files");
-
-        let _ = std::fs::remove_file(client_path);
-        let _ = std::fs::remove_file(server_path);
     }
 
     // ---- FakeCodecRateLimiter ----

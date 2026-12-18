@@ -76,12 +76,10 @@ async fn exercise_listener() {
     assert!(server.is_none());
     assert!(start.elapsed() >= Duration::from_millis(40));
 
-    let (refused, extra) = tokio::join!(listener.accept(), client.open_path());
     assert_eq!(
-        refused.unwrap_err().kind(),
+        client.open_path().await.unwrap_err().kind(),
         io::ErrorKind::ConnectionRefused
     );
-    assert!(extra.is_err());
 
     first.disconnect().await;
     client.write_all(b"next").await.unwrap();

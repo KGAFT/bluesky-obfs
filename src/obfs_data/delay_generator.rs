@@ -1,78 +1,128 @@
-use the_fourth_utils::rand;
-use std::time::{Duration, Instant};
+use crate::Limits;
 use crate::util::rand_util::generate_random_u8_vec;
+use std::time::{Duration, Instant};
+use the_fourth_utils::rand;
+use tokio::sync::oneshot;
+
 #[derive(Clone)]
-pub enum DelayType{
+pub enum DelayType {
     ArraySort((usize, usize)),
     SpinLoop(Duration),
 }
 
-pub struct DelayGenerator {
-
-}
+pub struct DelayGenerator {}
 
 impl DelayGenerator {
-    pub fn pick_and_perform_delay(delays: &[DelayType]){
-        if !delays.is_empty(){
-            let delay_idx = rand::random_range(..delays.len());
-            Self::perform_delay(&delays[delay_idx])
+    pub fn pick_and_perform_delay(delays: &[DelayType]) {
+        Self::pick_and_perform_delay_with_limits(delays, &Limits::default());
+    }
+
+    pub fn pick_and_perform_delay_with_limits(delays: &[DelayType], limits: &Limits) {
+        if !delays.is_empty() {
+            Self::perform_delay_with_limits(&delays[rand::random_range(..delays.len())], limits);
         }
     }
-    
-    /// Async variant, for every call site that can await.
-    ///
-    /// The synchronous versions below burn the calling thread: `spin_loop_delay`
-    /// spins and `array_sort_delay` sorts. Called from a tokio worker they stall
-    /// every other connection scheduled on that worker, which is both a
-    /// throughput problem and a timing side channel across connections. Here a
-    /// `SpinLoop` becomes a real timer, and the deliberate CPU burn of
-    /// `ArraySort` moves to the blocking pool where it belongs.
+
+    /// Excessive sort requests are skipped. The blocking task owns the permit
+    /// until it exits, even if the caller cancels during a sort.
     pub async fn pick_and_perform_delay_async(delays: &[DelayType]) {
+        Self::pick_and_perform_delay_async_with_limits(delays, &Limits::default()).await;
+    }
+
+    pub async fn pick_and_perform_delay_async_with_limits(delays: &[DelayType], limits: &Limits) {
         if delays.is_empty() {
             return;
         }
-        let delay_idx = rand::random_range(..delays.len());
-        match delays[delay_idx].clone() {
-            DelayType::SpinLoop(dur) => {
-                let cur_time = Instant::now();
+        match delays[rand::random_range(..delays.len())] {
+            DelayType::SpinLoop(dur) => tokio::time::sleep(dur).await,
+            DelayType::ArraySort((size, rounds)) => {
+                if !Self::within_budget(size, rounds, limits) {
+                    return;
+                }
+                let Ok(permit) = limits.sort_slots.clone().acquire_owned().await else {
+                    return;
+                };
+                let (worker, lifetime) = oneshot::channel::<()>();
                 let _ = tokio::task::spawn_blocking(move || {
-                    while cur_time.elapsed() < dur {}
-                }).await;
-            }
-            DelayType::ArraySort((array_size, amount)) => {
-                let _ = tokio::task::spawn_blocking(move || {
-                    Self::array_sort_delay(array_size, amount);
+                    let _permit = permit;
+                    Self::sort(size, rounds, || !worker.is_closed());
                 })
-                    .await;
+                .await;
+                drop(lifetime);
             }
         }
     }
 
-    pub fn perform_delay(delay: &DelayType){
-        match delay {
-            DelayType::ArraySort(times) => {
-                Self::array_sort_delay(times.0, times.1);
+    pub fn perform_delay(delay: &DelayType) {
+        Self::perform_delay_with_limits(delay, &Limits::default());
+    }
+
+    pub fn perform_delay_with_limits(delay: &DelayType, limits: &Limits) {
+        match *delay {
+            DelayType::ArraySort((size, rounds)) => {
+                if Self::within_budget(size, rounds, limits) {
+                    Self::sort(size, rounds, || true);
+                }
             }
-            DelayType::SpinLoop(dur) => {
-                Self::spin_loop_delay(dur.clone());
+            DelayType::SpinLoop(duration) => {
+                let start = Instant::now();
+                while start.elapsed() < duration {
+                    std::hint::spin_loop();
+                }
             }
         }
     }
 
-    fn array_sort_delay(array_size: usize, amount: usize){
-        let mut i: usize = 0;
-        while i < amount{
-            let mut arr = generate_random_u8_vec(array_size);
-            arr.sort_unstable();
-            i+=1
-        }
+    fn within_budget(size: usize, rounds: usize, limits: &Limits) -> bool {
+        size <= limits.sort_array_bytes
+            && rounds <= limits.sort_rounds
+            && size
+                .checked_mul(rounds)
+                .is_some_and(|n| n <= limits.sort_work_bytes)
     }
 
-    fn spin_loop_delay(spin_duration: Duration){
-        let start = Instant::now();
-
-        while start.elapsed() < spin_duration {
-            std::hint::spin_loop();
+    fn sort(size: usize, rounds: usize, mut active: impl FnMut() -> bool) {
+        for _ in 0..rounds {
+            if !active() {
+                break;
+            }
+            generate_random_u8_vec(size).sort_unstable();
         }
     }
+}
+
+#[test]
+fn sort_budget_caps_space_and_work() {
+    let limits = Limits::default();
+    assert!(DelayGenerator::within_budget(65536, 16, &limits));
+    assert!(!DelayGenerator::within_budget(65536, 17, &limits));
+    assert!(!DelayGenerator::within_budget(65537, 1, &limits));
+    assert!(!DelayGenerator::within_budget(0, usize::MAX, &limits));
+    assert!(!DelayGenerator::within_budget(usize::MAX, 2, &limits));
+}
+
+#[tokio::test]
+async fn custom_sort_limits_control_size_work_and_concurrency() {
+    let limits = crate::MemoryLimits {
+        sort_array_bytes: 8,
+        sort_rounds: 3,
+        sort_work_bytes: 16,
+        concurrent_sorts: 1,
+        ..Default::default()
+    }
+    .build()
+    .unwrap();
+    assert!(DelayGenerator::within_budget(8, 2, &limits));
+    assert!(!DelayGenerator::within_budget(9, 1, &limits));
+    assert!(!DelayGenerator::within_budget(8, 3, &limits));
+    assert!(!DelayGenerator::within_budget(1, 4, &limits));
+    let permit = limits.sort_slots.acquire().await.unwrap();
+    let job = DelayGenerator::pick_and_perform_delay_async_with_limits(
+        &[DelayType::ArraySort((8, 2))],
+        &limits,
+    );
+    tokio::pin!(job);
+    assert!(futures_util::poll!(&mut job).is_pending());
+    drop(permit);
+    job.await;
 }

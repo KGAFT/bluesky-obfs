@@ -7,6 +7,9 @@ use tokio_util::codec::{Decoder, Encoder};
 
 pub const TLS_HEADER_LEN: usize = 5;
 pub const TLS_MAX_RECORD_LEN: usize = 16640;
+/// RFC 5246 section 6.2.3. Record framing cannot infer a negotiated
+/// version from the legacy record version alone.
+pub(crate) const TLS_MAX_CIPHERTEXT_LEN: usize = 16_384 + 2_048;
 #[derive(Clone)]
 pub struct TlsCodec;
 
@@ -30,7 +33,7 @@ impl Decoder for TlsCodec {
         let payload_len =
             u16::from_be_bytes([src[3], src[4]]) as usize;
 
-        if payload_len > TLS_MAX_RECORD_LEN {
+        if payload_len > TLS_MAX_CIPHERTEXT_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("TLS record too large: {payload_len} bytes"),

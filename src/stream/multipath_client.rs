@@ -1,3 +1,4 @@
+use crate::Limits;
 use aggligator::{Cfg, Control, Link, alc::Stream, io::TxRxBox};
 use bytes::BytesMut;
 use futures_util::{SinkExt, StreamExt, TryStreamExt};
@@ -48,6 +49,7 @@ pub struct MultipathClient<A> {
 struct ClientPaths<A> {
     target: A,
     cfg: FakeCodecCfg,
+    limits: Limits,
     key: u64,
     control: Control<PathTx, PathRx, SocketAddr>,
     links: Vec<(Link<SocketAddr>, SpeedMeter)>,
@@ -55,6 +57,14 @@ struct ClientPaths<A> {
 
 impl<A: ToSocketAddrs + Send + Sync + 'static> MultipathClient<A> {
     pub async fn connect(target: A, cfg: FakeCodecCfg) -> io::Result<Self> {
+        Self::connect_with_limits(target, cfg, Limits::default()).await
+    }
+
+    pub async fn connect_with_limits(
+        target: A,
+        cfg: FakeCodecCfg,
+        limits: Limits,
+    ) -> io::Result<Self> {
         if cfg
             .path_scaling_strategy
             .delay_range()
@@ -65,14 +75,15 @@ impl<A: ToSocketAddrs + Send + Sync + 'static> MultipathClient<A> {
                 "empty path scaling delay range",
             ));
         }
-        let (peer, mut path, meter) = dial(&target, &cfg).await?;
+        let (peer, mut path, meter) = dial(&target, &cfg, &limits).await?;
         let key = register(&mut path, None, cfg.handshake_timeout).await?;
-        Self::from_registered_path(target, cfg, key, peer, path, meter).await
+        Self::from_registered_path(target, cfg, limits, key, peer, path, meter).await
     }
 
     async fn from_registered_path(
         target: A,
         cfg: FakeCodecCfg,
+        limits: Limits,
         key: u64,
         peer: SocketAddr,
         path: TxRxBox,
@@ -89,6 +100,7 @@ impl<A: ToSocketAddrs + Send + Sync + 'static> MultipathClient<A> {
             paths: Arc::new(Mutex::new(ClientPaths {
                 target,
                 cfg,
+                limits,
                 key,
                 control,
                 links: vec![(link, meter)],
@@ -115,9 +127,7 @@ impl<A: ToSocketAddrs + Send + Sync + 'static> MultipathClient<A> {
         self.pending.spawn(async move {
             tokio::time::sleep(delay).await;
             let mut paths = paths.lock().await;
-            if paths.has_capacity()
-                && let Err(_err) = paths.open_path().await
-            {
+            if let Err(_err) = paths.open_path().await {
                 crate::dbg_log!("Could not open additional multipath link: {_err}");
             }
         });
@@ -163,7 +173,13 @@ impl<A: ToSocketAddrs> ClientPaths<A> {
     }
 
     async fn open_path(&mut self) -> io::Result<Link<SocketAddr>> {
-        let (peer, mut path, meter) = dial(&self.target, &self.cfg).await?;
+        if !self.has_capacity() {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "no path capacity",
+            ));
+        }
+        let (peer, mut path, meter) = dial(&self.target, &self.cfg, &self.limits).await?;
         register(&mut path, Some(self.key), self.cfg.handshake_timeout).await?;
         let link = self.control.add(path.tx, path.rx, peer, &[], None).await?;
         self.links.retain(|(link, _)| !link.is_disconnected());
@@ -232,13 +248,14 @@ impl<A: ToSocketAddrs + Send + Sync + 'static> AsyncWrite for MultipathClient<A>
 async fn dial(
     target: &impl ToSocketAddrs,
     cfg: &FakeCodecCfg,
+    limits: &Limits,
 ) -> io::Result<(SocketAddr, TxRxBox, SpeedMeter)> {
     let socket = TcpStream::connect(target).await?;
     let peer = socket.peer_addr()?;
     socket.set_nodelay(true)?;
     let mut stream = MeteredStream::new(socket);
     let meter = stream.meter();
-    let mut codec = FakeCodec::new(cfg.clone());
+    let mut codec = FakeCodec::with_limits(cfg.clone(), limits.clone());
     if !codec.setup_stream(&mut stream).await {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -326,7 +343,15 @@ mod tests {
         let meter = local.meter();
         let (rx, tx) = split(local);
         let path = TxRxBox::new(IoTx::new(tx), IoRx::new(rx));
-        let connect = MultipathClient::from_registered_path(target, cfg, 123, target, path, meter);
+        let connect = MultipathClient::from_registered_path(
+            target,
+            cfg,
+            Limits::default(),
+            123,
+            target,
+            path,
+            meter,
+        );
         let accept = async {
             let server = Server::new(Cfg::default());
             let mut listener = server.listen().unwrap();
@@ -377,6 +402,15 @@ mod tests {
         assert_eq!(&bytes, b"cd");
 
         client.paths.lock().await.cfg.max_paths_per_client = 1;
+        assert_eq!(
+            client.open_path().await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionRefused
+        );
+        assert!(
+            timeout(Duration::from_millis(30), dials.accept())
+                .await
+                .is_err()
+        );
         client.write_all(b"e").await.unwrap();
         assert!(client.pending.is_empty());
         client.shutdown().await.unwrap();

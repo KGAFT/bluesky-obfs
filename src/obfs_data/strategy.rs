@@ -6,12 +6,38 @@ use the_fourth_utils::rand::RngExt;
 use the_fourth_utils::rkyv::{Archive, Deserialize, Serialize};
 use the_fourth_utils::structures::s_type::{StrongType, StructureType};
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum SizeError {
+    Overflow,
+    EmptyRange,
+    Framing,
+    RecordTooLarge,
+}
+
+impl std::fmt::Display for SizeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Overflow => "packet size or count overflow",
+            Self::EmptyRange => "empty padding range",
+            Self::Framing => "could not measure container framing",
+            Self::RecordTooLarge => "record too large",
+        })
+    }
+}
+impl std::error::Error for SizeError {}
+
+pub(super) fn random_padding(range: Range<usize>) -> Result<usize, SizeError> {
+    if range.is_empty() {
+        return Err(SizeError::EmptyRange);
+    }
+    Ok(rand::rng().random_range(range))
+}
+
 #[derive(Default, Clone, Debug, Serialize, Deserialize, Archive)]
 #[rkyv(crate = the_fourth_utils::rkyv)]
-pub struct UsedPacketSize{
+pub struct UsedPacketSize {
     pub size: usize,
     pub repeat_times: usize,
-
 }
 #[derive(Serialize, Deserialize, Debug, Archive, Clone)]
 #[rkyv(crate = the_fourth_utils::rkyv)]
@@ -27,15 +53,17 @@ pub struct ConnectionPattern {
     bandwidth_overall_len: usize,
 }
 
-impl StrongType for ConnectionPattern {
-    fn get_s_type(&self) -> &dyn StructureType {
-        &self.s_type
+impl ArchivedConnectionPattern {
+    pub(crate) fn run_count(&self) -> usize {
+        self.order.len()
     }
 }
 
+the_fourth_utils::impl_strong_type!(ConnectionPattern => ArchivedConnectionPattern);
+
 impl Default for ConnectionPattern {
     fn default() -> Self {
-        Self{
+        Self {
             s_type: ObSType::ConnectionPatternE,
             known_packet_sizes: HashMap::new(),
             order: Vec::new(),
@@ -50,43 +78,35 @@ impl ConnectionPattern {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn insert_packet(&mut self, mut packet: UsedPacketSize){
-        // The caller's `repeat_times` used to be overwritten with 1 before it was
-        // read, so a caller reporting N consecutive records of one size was
-        // counted as a single record: run lengths in `order`, the known-size
-        // histogram and the bandwidth total all under-counted every repeat.
+    pub fn insert_packet(&mut self, mut packet: UsedPacketSize) -> Result<(), SizeError> {
         let repeat = packet.repeat_times.max(1);
-        packet.repeat_times = repeat;
+        let size = packet.size;
+        let add = |value: usize| value.checked_add(repeat).ok_or(SizeError::Overflow);
+        let count = add(self.order_overall_len)?;
+        let bytes = size.checked_mul(repeat).ok_or(SizeError::Overflow)?;
+        let bandwidth = self
+            .bandwidth_overall_len
+            .checked_add(bytes)
+            .ok_or(SizeError::Overflow)?;
+        let known = add(self.known_packet_sizes.get(&size).copied().unwrap_or(0))?;
 
-        self.order_overall_len += repeat;
-        self.bandwidth_overall_len += packet.size * repeat;
-
-        let found_known =
-            if let Some(known_size_repeat) = self.known_packet_sizes.get_mut(&packet.size) {
-                *known_size_repeat += repeat;
-                true
-            } else {
-                false
-            };
-
-        if let Some(last) = self.order.last_mut() {
-            if last.size == packet.size {
-                last.repeat_times += repeat;
-            } else {
-                self.order.push(packet.clone());
-            }
+        // Commit only after the final fallible calculation succeeds.
+        if let Some(last) = self.order.last_mut().filter(|last| last.size == size) {
+            last.repeat_times = add(last.repeat_times)?;
         } else {
-            self.order.push(packet.clone());
+            packet.repeat_times = repeat;
+            self.order.push(packet);
         }
-
-        if !found_known {
-            self.known_packet_sizes.insert(packet.size, repeat);
-        }
+        self.known_packet_sizes.insert(size, known);
+        self.order_overall_len = count;
+        self.bandwidth_overall_len = bandwidth;
+        Ok(())
     }
 
-    pub fn finalize(&mut self){
+    pub fn finalize(&mut self) {
         self.sorted_packet_sizes.clear();
-        self.sorted_packet_sizes.extend(self.known_packet_sizes.keys());
+        self.sorted_packet_sizes
+            .extend(self.known_packet_sizes.keys());
         self.sorted_packet_sizes.sort_unstable();
     }
 
@@ -101,7 +121,10 @@ impl ConnectionPattern {
         self.order.len().saturating_sub(1)
     }
     pub fn overall_idx_to_order_idx_backwards(&self, end_offset: usize) -> usize {
-        let target = self.order_overall_len.saturating_sub(1 + end_offset);
+        let target = self
+            .order_overall_len
+            .saturating_sub(1)
+            .saturating_sub(end_offset);
         self.overall_idx_to_order_idx(target)
     }
 
@@ -117,17 +140,17 @@ impl ConnectionPattern {
         &self.known_packet_sizes
     }
 
-    pub fn check_if_size_exists(&self, size: usize) ->bool{
+    pub fn check_if_size_exists(&self, size: usize) -> bool {
         self.known_packet_sizes.contains_key(&size)
     }
 
     pub fn select_packet_size(&self, size: usize, max_derivation_percent: f64) -> Option<usize> {
-        if size == 0{
+        if size == 0 {
             return None;
         }
         for packet in self.sorted_packet_sizes.iter() {
-            if *packet >= size{
-                if *packet as f64/size as f64  - 1f64 < max_derivation_percent{
+            if *packet >= size {
+                if *packet as f64 / size as f64 - 1f64 < max_derivation_percent {
                     return Some(*packet);
                 } else {
                     break;
@@ -176,13 +199,17 @@ impl ConnectionPattern {
         Some(candidates[idx])
     }
 
-    pub fn select_packet_size_with_random_padding_fallback(&self, size: usize, max_derivation_percent: f64, random_padding: Range<usize>) -> usize {
-        if let Some(size) = self.select_packet_size(size, max_derivation_percent) {
-            size
-        } else {
-            let mut rng = rand::rng();
-            rng.random_range(random_padding.clone()) + size
+    pub fn select_packet_size_with_random_padding_fallback(
+        &self,
+        size: usize,
+        max_derivation_percent: f64,
+        padding: Range<usize>,
+    ) -> Result<usize, SizeError> {
+        if let Some(target) = self.select_packet_size(size, max_derivation_percent) {
+            return Ok(target);
         }
+        size.checked_add(random_padding(padding)?)
+            .ok_or(SizeError::Overflow)
     }
 
     pub fn clear(&mut self) {
@@ -204,4 +231,32 @@ impl ConnectionPattern {
     pub fn bandwidth_overall_len(&self) -> usize {
         self.bandwidth_overall_len
     }
+}
+#[test]
+fn size_failures_preserve_accounting() {
+    let mut p = ConnectionPattern::new();
+    p.insert_packet(UsedPacketSize {
+        size: 2,
+        repeat_times: 1,
+    })
+    .unwrap();
+    assert_eq!(
+        p.insert_packet(UsedPacketSize {
+            size: usize::MAX,
+            repeat_times: 2
+        }),
+        Err(SizeError::Overflow)
+    );
+    assert_eq!(p.order_overall_len(), 1);
+    assert_eq!(p.bandwidth_overall_len(), 2);
+    assert_eq!(p.known_packet_sizes().len(), 1);
+    assert_eq!(p.overall_idx_to_order_idx_backwards(usize::MAX), 0);
+    assert_eq!(
+        p.select_packet_size_with_random_padding_fallback(1, 0.0, 0..0),
+        Err(SizeError::EmptyRange)
+    );
+    assert_eq!(
+        p.select_packet_size_with_random_padding_fallback(usize::MAX, 0.0, 1..2),
+        Err(SizeError::Overflow)
+    );
 }
